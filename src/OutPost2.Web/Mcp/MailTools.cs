@@ -162,9 +162,10 @@ public sealed partial class MailTools(
     }
 
     [McpServerTool(Name = "read_mail", ReadOnly = true, OpenWorld = true)]
-    [Description("Read a message in full. Pass the handle from the last listing, e.g. 'a7kq', or the number, e.g. '2'.")]
+    [Description("Read a message in full. Pass the handle from the last listing, e.g. 'a7kq', or the number, e.g. '2'. Quoted reply history is left out by default; set full to true to get the whole body including everything quoted below it.")]
     public async Task<string> ReadMail(
         [Description("The handle in square brackets from the listing, or the number shown beside it.")] string message,
+        [Description("Include the quoted history as well. Use when the message says history was left out and you need it — a forward already includes its original without this.")] bool full = false,
         CancellationToken ct = default)
     {
         var found = await ResolveAsync(message, ct, Capabilities.MailRead);
@@ -173,7 +174,7 @@ public sealed partial class MailTools(
 
         try
         {
-            var m = await mail.ReadAsync(c, item.ItemId, ct);
+            var m = await mail.ReadAsync(c, item.ItemId, full, ct);
             if (m is null) return "That message no longer exists.";
 
             var sb = new StringBuilder();
@@ -207,6 +208,19 @@ public sealed partial class MailTools(
             if (m.HasAttachments) sb.AppendLine("Has attachments.");
             sb.AppendLine();
             sb.AppendLine(Untrusted.Fence("message body", HtmlToText.Clamp(m.Body, 8000)));
+
+            // Say so when content was removed (OP2-303). A body that simply stops is
+            // indistinguishable from one that had nothing more in it, and that silence is
+            // what sent an agent back to the user to ask for text sitting in their own
+            // mailbox. The count makes it concrete, and naming the parameter makes it
+            // actionable rather than just an apology.
+            if (m.StrippedHistoryChars > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"[Quoted history left out - about {m.StrippedHistoryChars:N0} "
+                            + "more characters below this. Read it with full: true.]");
+            }
+
             return sb.ToString().TrimEnd();
         }
         catch (MailAuthRequiredException ex) { return Untrusted.Scrub(ex.Message); }
@@ -1563,11 +1577,68 @@ public sealed partial class MailTools(
         return sb.ToString().TrimEnd();
     }
 
+    /// <summary>
+    /// Which attachment a caller meant, by number or by filename.
+    /// <para>
+    /// Returns the index, or a message saying why not — and NEVER silently falls back to
+    /// the first one (OP2-298, OP2-304). Handing back a different file's contents under
+    /// the requested file's name is wrong data presented as an answer, which is worse
+    /// than an error: on a six-attachment message it returned a 10 MB PDF, ~94k characters
+    /// of extracted text, every time something else was asked for.
+    /// </para>
+    /// </summary>
+    /// <remarks>Public so it can be tested directly: it is the whole of the fix.</remarks>
+    public static (int Index, string? Problem) PickAttachment(
+        IReadOnlyList<MailAttachment> items, string? selector)
+    {
+        if (string.IsNullOrWhiteSpace(selector)) return (0, null);
+
+        var want = selector.Trim();
+
+        if (int.TryParse(want, out var n))
+        {
+            if (n < 1 || n > items.Count)
+                return (-1, items.Count == 1
+                    ? "There is only 1 attachment."
+                    : $"There are only {items.Count} attachments.");
+
+            return (n - 1, null);
+        }
+
+        // By name. A filename is what list_attachments shows, so it is the obvious thing
+        // to pass, and both reports did exactly that before falling back to a number.
+        var exact = items.Index()
+            .Where(x => string.Equals(x.Item.Name, want, StringComparison.OrdinalIgnoreCase))
+            .Select(x => x.Index).ToList();
+
+        if (exact.Count == 1) return (exact[0], null);
+
+        if (exact.Count == 0)
+        {
+            var partial = items.Index()
+                .Where(x => x.Item.Name.Contains(want, StringComparison.OrdinalIgnoreCase))
+                .Select(x => x.Index).ToList();
+
+            if (partial.Count == 1) return (partial[0], null);
+            if (partial.Count == 0)
+                return (-1, $"No attachment here is called \"{Untrusted.Scrub(want)}\". "
+                          + $"There {(items.Count == 1 ? "is" : "are")} {items.Count}: "
+                          + Untrusted.Scrub(string.Join(", ", items.Select((a, i) => $"{i + 1}. {a.Name}"))));
+
+            exact = partial;
+        }
+
+        return (-1, $"\"{Untrusted.Scrub(want)}\" matches more than one attachment: "
+                  + Untrusted.Scrub(string.Join(", ", exact.Select(i => $"{i + 1}. {items[i].Name}")))
+                  + ". Say which number.");
+    }
+
     [McpServerTool(Name = "read_attachment", ReadOnly = true, OpenWorld = true)]
-    [Description("Read the text content of an attachment — PDF, Word, Excel, PowerPoint or plain text. Pass the message handle and the attachment number. To keep the original file itself rather than its text, use save_attachment.")]
+    [Description("Read the text content of an attachment — PDF, Word, Excel, PowerPoint or plain text. Pass the message handle and which attachment, either its number or its filename from list_attachments. To keep the original file itself rather than its text, use save_attachment.")]
     public async Task<string> ReadAttachment(
         [Description("The message handle from the listing, or the number shown beside it.")] string message,
-        [Description("Which attachment, from list_attachments. Defaults to the first.")] int attachmentNumber = 1,
+        [Description("Which attachment: its number from list_attachments, e.g. '2', or its filename, e.g. 'Draft Transition Doc.docx'. Defaults to the first.")] string? attachment = null,
+        [Description("Deprecated alias for attachment; pass attachment instead.")] int? attachmentNumber = null,
         CancellationToken ct = default)
     {
         var found = await ResolveAsync(message, ct, Capabilities.MailRead);
@@ -1577,9 +1648,8 @@ public sealed partial class MailTools(
         var items = await mail.ListAttachmentsAsync(c, item.ItemId, ct);
         if (items.Count == 0) return "That message has no attachments.";
 
-        var i = attachmentNumber - 1;
-        if (i < 0 || i >= items.Count)
-            return $"There {(items.Count == 1 ? "is only 1 attachment" : $"are only {items.Count} attachments")}.";
+        var (i, problem) = PickAttachment(items, attachment ?? attachmentNumber?.ToString());
+        if (problem is not null) return problem;
 
         var a = items[i];
 
@@ -1604,7 +1674,8 @@ public sealed partial class MailTools(
     [Description("Save the ORIGINAL file of an attachment — byte for byte, any type — to disk on the machine you are running on. Use this rather than read_attachment when the file itself is wanted, not its text. This server cannot write to your filesystem, so it returns a one-use download link per file and the exact command to fetch it into 'directory'; you run the command. Pass the message handle and the attachment number, or all=true for every attachment on the message.")]
     public async Task<string> SaveAttachment(
         [Description("The message handle from the listing, or the number shown beside it.")] string message,
-        [Description("Which attachment, from list_attachments. Defaults to the first. Ignored when all is true.")] int attachmentNumber = 1,
+        [Description("Which attachment: its number from list_attachments, e.g. '2', or its filename. Defaults to the first. Ignored when all is true.")] string? attachment = null,
+        [Description("Alias for attachment, kept because it is what callers already pass.")] int? attachmentNumber = null,
         [Description("Every attachment on the message in one call.")] bool all = false,
         [Description("The directory on YOUR machine to save into, e.g. 'C:/archive/2026/acme' or '/home/me/records'. Must be a full path — '~' is refused because it does not expand on Windows. Created if missing. Omit to save into the current directory.")] string? directory = null,
         CancellationToken ct = default)
@@ -1625,9 +1696,8 @@ public sealed partial class MailTools(
             if (all) chosen = Enumerable.Range(0, items.Count).ToList();
             else
             {
-                var i = attachmentNumber - 1;
-                if (i < 0 || i >= items.Count)
-                    return $"There {(items.Count == 1 ? "is only 1 attachment" : $"are only {items.Count} attachments")}.";
+                var (i, cannot) = PickAttachment(items, attachment ?? attachmentNumber?.ToString());
+                if (cannot is not null) return cannot;
                 chosen = [i];
             }
 

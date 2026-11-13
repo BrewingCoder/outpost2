@@ -58,7 +58,8 @@ public sealed class MailProviderSeamTests
             return Task.FromResult(new MailSearchResult { Items = [Summary(c)] });
         }
 
-        public Task<MailMessage?> ReadAsync(Connection c, string messageId, CancellationToken ct = default)
+        public Task<MailMessage?> ReadAsync(
+            Connection c, string messageId, bool full = false, CancellationToken ct = default)
         {
             Calls.Add($"read {c.Label} {messageId}");
             return Task.FromResult<MailMessage?>(new MailMessage

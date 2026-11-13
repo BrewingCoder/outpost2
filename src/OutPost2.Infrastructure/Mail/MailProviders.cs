@@ -79,8 +79,9 @@ public sealed class MailServiceRouter(IEnumerable<IMailProvider> providers) : IM
         CancellationToken ct = default) =>
         For(connection).ListAsync(connection, folder, top, unreadOnly, ct);
 
-    public Task<MailMessage?> ReadAsync(Connection connection, string messageId, CancellationToken ct = default) =>
-        For(connection).ReadAsync(connection, messageId, ct);
+    public Task<MailMessage?> ReadAsync(
+        Connection connection, string messageId, bool full = false, CancellationToken ct = default) =>
+        For(connection).ReadAsync(connection, messageId, full, ct);
 
     public Task<MailSearchResult> SearchAsync(
         Connection connection, string query, int top = 25, string? folderId = null,

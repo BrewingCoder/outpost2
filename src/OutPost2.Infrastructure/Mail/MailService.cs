@@ -15,7 +15,8 @@ public interface IMailService
         Connection connection, string folder = "inbox", int top = 25, bool unreadOnly = false,
         CancellationToken ct = default);
 
-    Task<MailMessage?> ReadAsync(Connection connection, string messageId, CancellationToken ct = default);
+    Task<MailMessage?> ReadAsync(
+        Connection connection, string messageId, bool full = false, CancellationToken ct = default);
 
     /// <summary>
     /// Searches a mailbox, following Graph's paging until <paramref name="top"/> results
@@ -208,7 +209,8 @@ public sealed class MailService(
         return (page?.Value ?? []).Select(m => m.ToSummary(connection.Label)).ToList();
     }
 
-    public async Task<MailMessage?> ReadAsync(Connection connection, string messageId, CancellationToken ct = default)
+    public async Task<MailMessage?> ReadAsync(
+        Connection connection, string messageId, bool full = false, CancellationToken ct = default)
     {
         using var http = await ClientAsync(connection, ct);
 
@@ -228,12 +230,30 @@ public sealed class MailService(
 
         // Prefer uniqueBody; fall back to body when Graph omits it (it is absent on some
         // single-message conversations).
-        var source = m.UniqueBody ?? m.Body;
-        var text = string.Equals(source?.ContentType, "html", StringComparison.OrdinalIgnoreCase)
-            ? HtmlToText.Convert(source?.Content)
-            : (source?.Content ?? "");
+        //
+        // EXCEPT on a forward, and except when the caller asked for everything (OP2-303).
+        // To Graph a forward's original IS quoted history, so uniqueBody deletes the one
+        // thing the message exists to carry: a forward came back as nothing but the
+        // sender's "Sorry, I forgot to cc you." with the entire forwarded complaint gone,
+        // and list_attachments showed nothing either, so it was unreachable from the tools.
+        //
+        // Only the OUTERMOST prefix decides. "RE: FW: ..." is a reply to a forward, and
+        // there the newest content really is the point, so uniqueBody stays right.
+        var wantsEverything = full || LooksForwarded(m.Subject);
+        var source = wantsEverything ? (m.Body ?? m.UniqueBody) : (m.UniqueBody ?? m.Body);
+        var text = Flatten(source);
 
         text = HtmlToText.TrimSignature(text);
+
+        // What the strip actually cost, so the caller can be told rather than left to infer
+        // it from a body that simply stops. Measured against the full body we already have
+        // in hand - this adds no second request.
+        var strippedChars = 0;
+        if (!ReferenceEquals(source, m.Body) && m.Body is not null)
+        {
+            var whole = HtmlToText.TrimSignature(Flatten(m.Body));
+            strippedChars = Math.Max(0, whole.Length - text.Length);
+        }
 
         return new MailMessage
         {
@@ -249,7 +269,8 @@ public sealed class MailService(
             Importance = MailImportances.FromWire(m.Importance),
             HasAttachments = m.HasAttachments,
             Body = text,
-            QuotedHistoryStripped = m.UniqueBody is not null,
+            QuotedHistoryStripped = !wantsEverything && m.UniqueBody is not null,
+            StrippedHistoryChars = strippedChars,
         };
     }
 
@@ -1493,18 +1514,50 @@ public sealed class MailService(
         [property: JsonPropertyName("isInline")] bool IsInline,
         [property: JsonPropertyName("@odata.type")] string? ODataType);
 
+    /// <summary>Graph body part to clean text, HTML or not.</summary>
+    private static string Flatten(GraphBody? body) =>
+        string.Equals(body?.ContentType, "html", StringComparison.OrdinalIgnoreCase)
+            ? HtmlToText.Convert(body?.Content)
+            : (body?.Content ?? "");
+
+    /// <summary>
+    /// Whether this message is itself a forward, judged on the OUTERMOST subject prefix.
+    /// "RE: FW: x" is a reply and answers false; "FW: RE: x" is a forward and answers true.
+    /// </summary>
+    private static bool LooksForwarded(string? subject)
+    {
+        var s = (subject ?? "").TrimStart();
+        return s.StartsWith("fw:", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith("fwd:", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith("fw :", StringComparison.OrdinalIgnoreCase)
+            || s.StartsWith("tr:", StringComparison.OrdinalIgnoreCase);   // Outlook, French UI
+    }
+
     private static string Describe(System.Net.HttpStatusCode status, string body)
     {
+        // Graph can answer with an error object whose message is an EMPTY STRING - it did
+        // exactly that throughout the 2026-11-12 Outlook degradation, as
+        // {"error":{"code":"UnknownError","message":""}}. GetString() returns "" rather than
+        // null there, so `?? status` never fired and callers were handed
+        // "home: could not list the folders —" with nothing after the dash (OP2-301).
+        // An error that names no cause cannot be acted on and cannot be told apart from a
+        // defect of our own, which is how a provider outage got filed as a tool bug.
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("error", out var e) &&
-                e.TryGetProperty("message", out var m))
-                return m.GetString() ?? status.ToString();
+            if (doc.RootElement.TryGetProperty("error", out var e))
+            {
+                var message = e.TryGetProperty("message", out var m) ? m.GetString()?.Trim() : null;
+                if (!string.IsNullOrEmpty(message)) return message;
+
+                // No message: the code still says more than the status alone.
+                var code = e.TryGetProperty("code", out var c) ? c.GetString()?.Trim() : null;
+                if (!string.IsNullOrEmpty(code)) return $"{code} (HTTP {(int)status})";
+            }
         }
         catch { /* not JSON */ }
 
-        return status.ToString();
+        return $"{status} (HTTP {(int)status})";
     }
 
     // ── Graph wire types ─────────────────────────────────────────────────────
