@@ -488,6 +488,20 @@ public sealed class AttachToIssueTests
     }
 
     [Fact]
+    public async Task A_different_file_whose_name_starts_with_the_same_stem_is_still_sent()
+    {
+        var (svc, http, yt) = Fake();
+        // Added a minute ago, same size: the old prefix rule took it for "shot.png".
+        yt.Attachments.Add(("12-1", "shot-final.png", 500, Ms(DateTimeOffset.UtcNow.AddMinutes(-1)), null));
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("shot.png", 500)], null);
+
+        Assert.Single(http.Posts("/attachments"));
+        Assert.Equal(AttachmentOutcome.Attached, report.Files.Single().Outcome);
+        Assert.Equal("shot.png", report.Files.Single().Stored!.Name);
+    }
+
+    [Fact]
     public async Task Calling_again_with_a_comment_reuses_the_comment_instead_of_making_a_second()
     {
         var (svc, http, yt) = Fake();
@@ -515,8 +529,18 @@ public sealed class AttachToIssueTests
     [InlineData("SHOT.PNG", "shot.png", true)]
     [InlineData("shot (1).png", "shot.png", true)]
     [InlineData("shot_2.png", "shot.png", true)]
+    [InlineData("Shot (12).PNG", "shot.png", true)]
     [InlineData("shot.jpg", "shot.png", false)]
     [InlineData("screenshot.png", "shot.png", false)]
+    // A longer name that merely starts with the stem is a different file, not a rename.
+    [InlineData("shot-final.png", "shot.png", false)]
+    [InlineData("shot2.png", "shot.png", false)]
+    [InlineData("shot (final).png", "shot.png", false)]
+    [InlineData("shot_v2.png", "shot.png", false)]
+    [InlineData("shot (1) (2).png", "shot.png", false)]
+    [InlineData("shot (1).png.png", "shot.png", false)]
+    [InlineData("README (1)", "README", true)]
+    [InlineData("README-old", "README", false)]
     public void A_stored_name_matches_the_sent_one_or_a_rename_of_it(string stored, string sent, bool same)
     {
         Assert.Equal(same, YouTrackService.SameName(stored, sent));

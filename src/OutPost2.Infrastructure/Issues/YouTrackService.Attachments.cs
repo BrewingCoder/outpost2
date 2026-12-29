@@ -349,8 +349,14 @@ public sealed partial class YouTrackService
             && (Moment(a.Created) is not { } at || at >= notBefore));
 
     /// <summary>
-    /// The same name, or one YouTrack could have made from it to avoid a clash: the same
-    /// extension with the original stem at the front ("shot (1).png" for "shot.png").
+    /// The same name, or one YouTrack could have made from it to avoid a clash: the original
+    /// stem followed by a counter — " (1)" or "_1" — and then the same extension
+    /// ("shot (1).png" or "shot_1.png" for "shot.png"). Case is ignored.
+    /// <para>
+    /// Nothing looser. A stem that merely starts the stored name is a different file:
+    /// "shot-final.png" is not a rename of "shot.png", and taking it for one would report a
+    /// real file as already there and never send it.
+    /// </para>
     /// </summary>
     public static bool SameName(string? stored, string sent)
     {
@@ -359,10 +365,18 @@ public sealed partial class YouTrackService
 
         var ext = Path.GetExtension(sent);
         var stem = Path.GetFileNameWithoutExtension(sent);
-        return stem.Length > 0
-               && Path.GetExtension(stored).Equals(ext, StringComparison.OrdinalIgnoreCase)
-               && Path.GetFileNameWithoutExtension(stored).StartsWith(stem, StringComparison.OrdinalIgnoreCase);
+        if (stem.Length == 0 || !Path.GetExtension(stored).Equals(ext, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var storedStem = Path.GetFileNameWithoutExtension(stored);
+        if (!storedStem.StartsWith(stem, StringComparison.OrdinalIgnoreCase)) return false;
+
+        return DedupSuffix.IsMatch(storedStem[stem.Length..]);
     }
+
+    /// <summary>The counter a tracker adds to keep two names apart: " (2)" or "_2", and nothing else.</summary>
+    private static readonly System.Text.RegularExpressions.Regex DedupSuffix =
+        new(@"^(?: \([0-9]{1,6}\)|_[0-9]{1,6})$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     /// <summary>
     /// A comment with this exact text made since the files were staged: the one an earlier
