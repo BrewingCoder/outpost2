@@ -1,7 +1,8 @@
 namespace OutPost2.Core.Files;
 
 /// <summary>
-/// Permission to fetch one mail attachment's original bytes, exactly once (OP2-265).
+/// Permission to fetch one attachment's original bytes, exactly once — from mail (OP2-265)
+/// or from a YouTrack issue (OP2-307).
 /// <para>
 /// The inbound mirror of <see cref="UploadTicket"/>. <c>read_attachment</c> returns extracted
 /// text, which is no substitute when the file itself is the record: it drops a PDF's
@@ -31,11 +32,28 @@ public sealed class DownloadTicket
     /// <summary>The mailbox it reads from. Re-checked on use: a connection can be removed or lose its read permission inside fifteen minutes.</summary>
     public required Guid ConnectionId { get; init; }
 
-    /// <summary>Graph's message id. Long and opaque; never shown to anybody.</summary>
-    public required string MessageId { get; init; }
+    /// <summary>
+    /// Graph's message id, for a mail attachment. Long and opaque; never shown to anybody.
+    /// Null on a ticket for an issue attachment — exactly one of this and
+    /// <see cref="IssueKey"/> is set, and the database enforces it.
+    /// </summary>
+    public string? MessageId { get; init; }
 
-    /// <summary>Graph's attachment id. Long and opaque; never shown to anybody.</summary>
+    /// <summary>
+    /// The issue, for a YouTrack attachment (OP2-307), e.g. "OP2-14". Null on a mail ticket,
+    /// which is also what every ticket minted before this column existed has, so they all
+    /// still read as mail.
+    /// </summary>
+    public string? IssueKey { get; init; }
+
+    /// <summary>
+    /// The provider's attachment id: Graph's (long, opaque) for mail, YouTrack's
+    /// ("12-21") for an issue. Never shown to anybody.
+    /// </summary>
     public required string AttachmentId { get; init; }
+
+    /// <summary>What the ticket opens, from which of the two ids is set.</summary>
+    public DownloadSource Source => IssueKey is null ? DownloadSource.Mail : DownloadSource.IssueAttachment;
 
     /// <summary>
     /// The name the file is served under — already made safe by <see cref="SafeFileName"/>,
@@ -65,4 +83,14 @@ public sealed class DownloadTicket
     /// ordinary; still a hard bound on how much unauthenticated read surface is open.
     /// </summary>
     public const int MaxOutstanding = 50;
+}
+
+/// <summary>Where a <see cref="DownloadTicket"/>'s file lives, and so which capability it is re-checked against.</summary>
+public enum DownloadSource
+{
+    /// <summary>A mail attachment; needs mail.read on the connection.</summary>
+    Mail,
+
+    /// <summary>A YouTrack issue or comment attachment; needs issues.read on the connection.</summary>
+    IssueAttachment,
 }

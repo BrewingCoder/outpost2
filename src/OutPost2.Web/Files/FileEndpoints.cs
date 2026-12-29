@@ -12,6 +12,12 @@ namespace OutPost2.Web.Files;
 
 public static class FileEndpoints
 {
+    /// <summary>
+    /// The optional digest header on <c>PUT /files/stage/{token}</c>: the body's SHA-256 as
+    /// lower-case hex. The desktop extension (OP2-308) sends it under exactly this name.
+    /// </summary>
+    public const string ContentSha256Header = "X-Content-SHA256";
+
     public static void MapFileEndpoints(this WebApplication app)
     {
         // Redeeming an upload ticket, deliberately OUTSIDE the authorised group (OP2-252).
@@ -37,12 +43,35 @@ public static class FileEndpoints
                         "That upload link is not valid any more. Ask for a new one.",
                         statusCode: StatusCodes.Status403Forbidden);
 
+                // An optional digest of the body (OP2-308), so the sender can know the server
+                // holds exactly the file it meant rather than taking the PUT on trust. Looked
+                // at only after the ticket is claimed, like everything else the caller sends:
+                // one order for every request, and an unknown token still gets the same 403
+                // whatever headers came with it. A malformed one therefore spends the ticket,
+                // which costs a stage_file call and is said in the reply.
+                byte[]? expectedSha256 = null;
+                if (ctx.Request.Headers.TryGetValue(ContentSha256Header, out var claimedSha256))
+                {
+                    expectedSha256 = Sha256CheckedStream.Parse(claimedSha256.ToString());
+                    if (expectedSha256 is null)
+                        return Results.Problem(
+                            $"{ContentSha256Header} must be the file's SHA-256 as 64 hex digits. Nothing was "
+                            + "stored. The link is spent — ask for a new one.",
+                            statusCode: StatusCodes.Status400BadRequest);
+                }
+
                 try
                 {
                     // Capped while reading, not from Content-Length, which the sender
                     // writes. A truncating stream means a liar gets a 413 rather than a
                     // quota's worth of someone else's disk.
                     await using var capped = new CappedStream(ctx.Request.Body, ticket.MaxBytes);
+
+                    // Checked at the end of the body, before the staging service stores
+                    // anything, so a mismatch leaves nothing behind.
+                    await using var hashed = expectedSha256 is null
+                        ? null
+                        : new Sha256CheckedStream(capped, expectedSha256);
 
                     // The filename agreed at mint wins, then a header, then the handle
                     // (OP2-277). The staging service adds an extension from the bytes if
@@ -57,7 +86,7 @@ public static class FileEndpoints
                         string.IsNullOrWhiteSpace(ctx.Request.ContentType)
                             ? "application/octet-stream"
                             : ctx.Request.ContentType,
-                        capped, ctx.RequestAborted);
+                        (Stream?)hashed ?? capped, ctx.RequestAborted);
 
                     await tickets.RecordAsync(ticket.TokenHash, staged.Id, ctx.RequestAborted);
 
@@ -76,6 +105,9 @@ public static class FileEndpoints
                         fileName = staged.FileName,
                         contentType = staged.ContentType,
                         bytes = staged.SizeBytes,
+                        // What the server holds, hashed by the server, so a sender that did
+                        // not send X-Content-SHA256 can still compare afterwards (OP2-308).
+                        sha256 = staged.Sha256?.ToLowerInvariant(),
                         expiresAt = staged.ExpiresAt,
                         warning = FileTypes.HasExtension(staged.FileName)
                             ? null
@@ -90,6 +122,13 @@ public static class FileEndpoints
                         $"That is larger than the {ticket.MaxBytes} bytes this link was for. "
                         + "Ask for a new one with the right size.",
                         statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+                catch (ContentHashMismatchException)
+                {
+                    return Results.Problem(
+                        $"The file that arrived does not match the SHA-256 in {ContentSha256Header}, so it "
+                        + "was not kept. The link is spent — ask for a new one and send the file again.",
+                        statusCode: StatusCodes.Status400BadRequest);
                 }
                 catch (InvalidOperationException ex)
                 {
@@ -124,7 +163,8 @@ public static class FileEndpoints
         // against the connection as it is NOW, not as it was when the link was minted.
         app.MapGet("/files/attachment/{token}", async (
                 HttpContext ctx, IDownloadTicketService tickets, IConnectionStore connections,
-                IMailService mail, ILogger<Program> log, string token) =>
+                IMailService mail, OutPost2.Infrastructure.Issues.IYouTrackService youtrack,
+                ILogger<Program> log, string token) =>
             {
                 var ticket = await tickets.RedeemAsync(
                     token, ctx.Connection.RemoteIpAddress?.ToString(), ctx.RequestAborted);
@@ -134,6 +174,11 @@ public static class FileEndpoints
                     return Results.Problem(
                         "That download link is not valid any more. Ask for a new one.",
                         statusCode: StatusCodes.Status403Forbidden);
+
+                // A YouTrack attachment (OP2-307): its own capability, its own fetch, and
+                // always a download. Everything below is the mail path, unchanged.
+                if (ticket.Source == DownloadSource.IssueAttachment)
+                    return await ServeIssueAttachmentAsync(ctx, ticket, connections, youtrack, log);
 
                 var c = await connections.GetAsync(ticket.UserId, ticket.ConnectionId, ctx.RequestAborted);
                 var read = c?.Capabilities.FirstOrDefault(x => x.Name == Capabilities.MailRead);
@@ -145,7 +190,8 @@ public static class FileEndpoints
                 // tests passed because they never cross the endpoint.
                 if (c is null
                     || c.State is not (ConnectionState.Active or ConnectionState.Consented)
-                    || read is null || !read.Usable)
+                    || read is null || !read.Usable
+                    || ticket.MessageId is null)
                     return Results.Problem(
                         "The mailbox this link reads from is no longer connected for reading.",
                         statusCode: StatusCodes.Status403Forbidden);
@@ -263,5 +309,81 @@ public static class FileEndpoints
             await svc.CancelAsync(ctx.User.UserId(), id);
             return Results.Redirect("/jobs");
         });
+    }
+
+    /// <summary>
+    /// Serves a YouTrack attachment from a download ticket that has already been spent
+    /// (OP2-307). The mirror of the mail path above, with three differences that are the
+    /// point of it:
+    /// <list type="bullet">
+    /// <item>re-checked against <c>issues.read</c> on the connection as it is NOW, on a
+    /// connection that is still a YouTrack one;</item>
+    /// <item>fetched only from that connection's own host, by the service, never from a
+    /// link YouTrack handed back;</item>
+    /// <item>ALWAYS a download. An issue attachment is whatever somebody dragged onto a
+    /// ticket, and an HTML or SVG file shown inline here would run script on the origin
+    /// where users are signed in. So it goes out as <c>application/octet-stream</c> with
+    /// <c>Content-Disposition: attachment</c>, <c>nosniff</c>, and a sandboxing CSP in case
+    /// anything ever renders it regardless.</item>
+    /// </list>
+    /// </summary>
+    internal static async Task<IResult> ServeIssueAttachmentAsync(
+        HttpContext ctx, DownloadTicket ticket, IConnectionStore connections,
+        OutPost2.Infrastructure.Issues.IYouTrackService youtrack, ILogger log)
+    {
+        var c = await connections.GetAsync(ticket.UserId, ticket.ConnectionId, ctx.RequestAborted);
+        var read = c?.Capabilities.FirstOrDefault(x => x.Name == Capabilities.IssuesRead);
+
+        if (c is null
+            || c.Provider != ProviderKind.YouTrack
+            || c.State is not (ConnectionState.Active or ConnectionState.Consented)
+            || read is null || !read.Usable
+            || ticket.IssueKey is null)
+            return Results.Problem(
+                "The tracker this link reads from is no longer connected for reading issues.",
+                statusCode: StatusCodes.Status403Forbidden);
+
+        try
+        {
+            var file = await youtrack.OpenIssueAttachmentAsync(
+                c, ticket.IssueKey, ticket.AttachmentId,
+                OutPost2.Infrastructure.Issues.YouTrackService.MaxAttachmentBytes, ctx.RequestAborted);
+
+            if (file is null)
+                return Results.Problem(
+                    "That attachment is no longer on the issue — it may have been removed. "
+                    + "The link is spent; ask for a new one.",
+                    statusCode: StatusCodes.Status404NotFound);
+
+            ctx.Response.Headers["X-Content-SHA256"] =
+                Convert.ToHexString(SHA256.HashData(file.Bytes)).ToLowerInvariant();
+            ctx.Response.Headers.XContentTypeOptions = "nosniff";
+            ctx.Response.Headers.ContentSecurityPolicy = "default-src 'none'; sandbox";
+            ctx.Response.Headers.CacheControl = "no-store, no-cache, max-age=0, private";
+            ctx.Response.Headers.Pragma = "no-cache";
+
+            log.LogInformation(
+                "Served issue attachment \"{Name}\" of {Issue} ({Bytes} bytes) for {User} from a download ticket.",
+                ticket.FileName, ticket.IssueKey, file.Bytes.Length, ticket.UserId);
+
+            // Never the type YouTrack reported: that is the uploader's claim, and it is
+            // exactly what would make a browser render it. The download name makes this
+            // Content-Disposition: attachment.
+            return Results.File(file.Bytes, "application/octet-stream", ticket.FileName);
+        }
+        catch (OutPost2.Infrastructure.Issues.YouTrackAttachmentException ex)
+        {
+            // Our own words, naming no token and no link, so they can be passed on.
+            log.LogWarning("An issue download ticket for {User} was refused: {Why}", ticket.UserId, ex.Message);
+            return Results.Problem(ex.Message + " The link is spent; ask for a new one.",
+                statusCode: StatusCodes.Status502BadGateway);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogError(ex, "An issue download ticket redeemed by {User} could not be served.", ticket.UserId);
+            return Results.Problem(
+                "The attachment could not be fetched. The link is spent — ask for a new one.",
+                statusCode: StatusCodes.Status502BadGateway);
+        }
     }
 }
