@@ -144,14 +144,14 @@ public sealed class IssueTools(
                       + (from > 0 ? $", from character {from:N0}" : "") + ":");
         sb.AppendLine(Untrusted.Fence("issue comment", text));
 
-        // Its files, by the same numbers get_issue lists them under (OP2-307).
+        // Its files, by the same numbers get_issue lists them under (OP2-307). Their names
+        // are the uploader's, so they go in the same fenced list get_issue uses.
         var files = i.Attachments.Where(a => a.CommentNumber == number && !a.Removed).ToList();
         if (files.Count > 0)
         {
             sb.AppendLine();
-            sb.AppendLine($"Attached to this comment: "
-                          + string.Join(", ", files.Select(a => $"#{a.Number} {Untrusted.Scrub(a.Name)}"))
-                          + ". Read one with read_issue_attachment.");
+            sb.AppendLine("Attached to this comment:");
+            sb.AppendLine(AttachmentList(files));
         }
 
         if (remaining > 0)
@@ -394,8 +394,8 @@ public sealed class IssueTools(
     {
         var items = all.Where(a => !a.Removed).ToList();
 
-        string There() => $"There {(items.Count == 1 ? "is" : "are")} {items.Count}: "
-                          + string.Join(", ", items.Select(a => $"#{a.Number} {Untrusted.Scrub(a.Name)}")) + ".";
+        // The names are the uploaders', so the list of them is fenced, as get_issue's is.
+        string There() => $"There {(items.Count == 1 ? "is" : "are")} {items.Count}:\n" + Candidates(items);
 
         if (items.Count == 0)
             return (null, all.Count == 0
@@ -441,10 +441,14 @@ public sealed class IssueTools(
             exact = partial;
         }
 
-        return (null, $"\"{Untrusted.Scrub(want)}\" matches more than one attachment: "
-                      + string.Join(", ", exact.Select(a => $"#{a.Number} {Untrusted.Scrub(a.Name)}"))
-                      + ". Say which number.");
+        return (null, $"\"{Untrusted.Scrub(want)}\" matches more than one attachment. Say which number:\n"
+                      + Candidates(exact));
     }
+
+    /// <summary>Numbers and names, one per line, fenced: the names are whatever the uploader chose.</summary>
+    private static string Candidates(IEnumerable<IssueAttachment> items) =>
+        Untrusted.Fence("issue attachment names",
+            string.Join("\n", items.Select(a => $"#{a.Number} {Untrusted.Scrub(a.Name)}")));
 
     /// <summary>
     /// The image type, judged from the bytes rather than from what the uploader claimed.
@@ -484,11 +488,14 @@ public sealed class IssueTools(
             var (a, problem) = PickIssueAttachment(items, attachment);
             if (a is null) return Said(problem!);
 
+            // Outside the fence only what is ours or a number; the name, the type and who
+            // added it are the uploader's words and go inside it.
             var where = a.CommentNumber is { } cn ? $" on comment #{cn}" : a.OnUnlistedComment ? " on a comment" : "";
-            var header = $"#{a.Number} {Untrusted.Scrub(a.Name)} ({Untrusted.Scrub(a.MimeType ?? "type unknown")}, {a.HumanSize})"
-                         + $"{where} of {Untrusted.Scrub(issueKey)}"
-                         + (a.Author is null ? "" : $", added by {Untrusted.Scrub(a.Author)}")
-                         + (a.Created is { } at ? $" on {When(at)}" : "") + ".";
+            var header = $"Attachment #{a.Number}{where} of {Untrusted.Scrub(issueKey)}, {a.HumanSize}"
+                         + (a.Created is { } at ? $", added {When(at)}" : "") + ":\n"
+                         + Untrusted.Fence("issue attachment details",
+                             $"{Untrusted.Scrub(a.Name)} — {Untrusted.Scrub(a.MimeType ?? "type unknown")}"
+                             + (a.Author is null ? "" : $", added by {Untrusted.Scrub(a.Author)}"));
 
             var tooBig = a.SizeBytes > YouTrackService.MaxAttachmentBytes;
             var image = LooksLikeImage(a);
@@ -550,7 +557,8 @@ public sealed class IssueTools(
 
             var (window, remaining) = Window(text, textFrom, AttachmentTextWindow);
             var sb = new StringBuilder();
-            sb.AppendLine(header + (textFrom > 0 ? $" From character {textFrom:N0}:" : ""));
+            sb.AppendLine(header);
+            if (textFrom > 0) sb.AppendLine($"Its text from character {textFrom:N0}:");
             sb.AppendLine(Untrusted.Fence("attachment text", window));
             if (remaining > 0)
             {
