@@ -124,7 +124,8 @@ public static class FileEndpoints
         // against the connection as it is NOW, not as it was when the link was minted.
         app.MapGet("/files/attachment/{token}", async (
                 HttpContext ctx, IDownloadTicketService tickets, IConnectionStore connections,
-                IMailService mail, ILogger<Program> log, string token) =>
+                IMailService mail, OutPost2.Infrastructure.Issues.IYouTrackService youtrack,
+                ILogger<Program> log, string token) =>
             {
                 var ticket = await tickets.RedeemAsync(
                     token, ctx.Connection.RemoteIpAddress?.ToString(), ctx.RequestAborted);
@@ -134,6 +135,11 @@ public static class FileEndpoints
                     return Results.Problem(
                         "That download link is not valid any more. Ask for a new one.",
                         statusCode: StatusCodes.Status403Forbidden);
+
+                // A YouTrack attachment (OP2-307): its own capability, its own fetch, and
+                // always a download. Everything below is the mail path, unchanged.
+                if (ticket.Source == DownloadSource.IssueAttachment)
+                    return await ServeIssueAttachmentAsync(ctx, ticket, connections, youtrack, log);
 
                 var c = await connections.GetAsync(ticket.UserId, ticket.ConnectionId, ctx.RequestAborted);
                 var read = c?.Capabilities.FirstOrDefault(x => x.Name == Capabilities.MailRead);
@@ -145,7 +151,8 @@ public static class FileEndpoints
                 // tests passed because they never cross the endpoint.
                 if (c is null
                     || c.State is not (ConnectionState.Active or ConnectionState.Consented)
-                    || read is null || !read.Usable)
+                    || read is null || !read.Usable
+                    || ticket.MessageId is null)
                     return Results.Problem(
                         "The mailbox this link reads from is no longer connected for reading.",
                         statusCode: StatusCodes.Status403Forbidden);
@@ -263,5 +270,81 @@ public static class FileEndpoints
             await svc.CancelAsync(ctx.User.UserId(), id);
             return Results.Redirect("/jobs");
         });
+    }
+
+    /// <summary>
+    /// Serves a YouTrack attachment from a download ticket that has already been spent
+    /// (OP2-307). The mirror of the mail path above, with three differences that are the
+    /// point of it:
+    /// <list type="bullet">
+    /// <item>re-checked against <c>issues.read</c> on the connection as it is NOW, on a
+    /// connection that is still a YouTrack one;</item>
+    /// <item>fetched only from that connection's own host, by the service, never from a
+    /// link YouTrack handed back;</item>
+    /// <item>ALWAYS a download. An issue attachment is whatever somebody dragged onto a
+    /// ticket, and an HTML or SVG file shown inline here would run script on the origin
+    /// where users are signed in. So it goes out as <c>application/octet-stream</c> with
+    /// <c>Content-Disposition: attachment</c>, <c>nosniff</c>, and a sandboxing CSP in case
+    /// anything ever renders it regardless.</item>
+    /// </list>
+    /// </summary>
+    internal static async Task<IResult> ServeIssueAttachmentAsync(
+        HttpContext ctx, DownloadTicket ticket, IConnectionStore connections,
+        OutPost2.Infrastructure.Issues.IYouTrackService youtrack, ILogger log)
+    {
+        var c = await connections.GetAsync(ticket.UserId, ticket.ConnectionId, ctx.RequestAborted);
+        var read = c?.Capabilities.FirstOrDefault(x => x.Name == Capabilities.IssuesRead);
+
+        if (c is null
+            || c.Provider != ProviderKind.YouTrack
+            || c.State is not (ConnectionState.Active or ConnectionState.Consented)
+            || read is null || !read.Usable
+            || ticket.IssueKey is null)
+            return Results.Problem(
+                "The tracker this link reads from is no longer connected for reading issues.",
+                statusCode: StatusCodes.Status403Forbidden);
+
+        try
+        {
+            var file = await youtrack.OpenIssueAttachmentAsync(
+                c, ticket.IssueKey, ticket.AttachmentId,
+                OutPost2.Infrastructure.Issues.YouTrackService.MaxAttachmentBytes, ctx.RequestAborted);
+
+            if (file is null)
+                return Results.Problem(
+                    "That attachment is no longer on the issue — it may have been removed. "
+                    + "The link is spent; ask for a new one.",
+                    statusCode: StatusCodes.Status404NotFound);
+
+            ctx.Response.Headers["X-Content-SHA256"] =
+                Convert.ToHexString(SHA256.HashData(file.Bytes)).ToLowerInvariant();
+            ctx.Response.Headers.XContentTypeOptions = "nosniff";
+            ctx.Response.Headers.ContentSecurityPolicy = "default-src 'none'; sandbox";
+            ctx.Response.Headers.CacheControl = "no-store, no-cache, max-age=0, private";
+            ctx.Response.Headers.Pragma = "no-cache";
+
+            log.LogInformation(
+                "Served issue attachment \"{Name}\" of {Issue} ({Bytes} bytes) for {User} from a download ticket.",
+                ticket.FileName, ticket.IssueKey, file.Bytes.Length, ticket.UserId);
+
+            // Never the type YouTrack reported: that is the uploader's claim, and it is
+            // exactly what would make a browser render it. The download name makes this
+            // Content-Disposition: attachment.
+            return Results.File(file.Bytes, "application/octet-stream", ticket.FileName);
+        }
+        catch (OutPost2.Infrastructure.Issues.YouTrackAttachmentException ex)
+        {
+            // Our own words, naming no token and no link, so they can be passed on.
+            log.LogWarning("An issue download ticket for {User} was refused: {Why}", ticket.UserId, ex.Message);
+            return Results.Problem(ex.Message + " The link is spent; ask for a new one.",
+                statusCode: StatusCodes.Status502BadGateway);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogError(ex, "An issue download ticket redeemed by {User} could not be served.", ticket.UserId);
+            return Results.Problem(
+                "The attachment could not be fetched. The link is spent — ask for a new one.",
+                statusCode: StatusCodes.Status502BadGateway);
+        }
     }
 }

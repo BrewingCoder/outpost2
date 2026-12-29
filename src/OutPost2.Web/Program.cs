@@ -164,6 +164,17 @@ builder.Services.AddHttpClient("telegram").ConfigureHttpClient(c => c.Timeout = 
 builder.Services.AddHttpClient("youtrack")
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(30))
     .ConfigurePrimaryHttpMessageHandler(TrustedRootHandler);
+// Issue attachments (OP2-307): never follows a redirect, so a YouTrack answer cannot send
+// this server — with the connection's token — to another host. Longer than the API client
+// because a file can be tens of megabytes.
+builder.Services.AddHttpClient(OutPost2.Infrastructure.Issues.YouTrackService.FilesClient)
+    .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromMinutes(2))
+    .ConfigurePrimaryHttpMessageHandler(sp =>
+    {
+        var handler = TrustedRootHandler(sp);
+        if (handler is HttpClientHandler h) h.AllowAutoRedirect = false;
+        return handler;
+    });
 builder.Services.AddHttpClient("github")
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(30))
     .ConfigurePrimaryHttpMessageHandler(TrustedRootHandler);

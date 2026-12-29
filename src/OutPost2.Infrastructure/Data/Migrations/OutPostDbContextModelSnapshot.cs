@@ -388,8 +388,11 @@ namespace OutPost2.Infrastructure.Data.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
 
+                    b.Property<string>("IssueKey")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
                     b.Property<string>("MessageId")
-                        .IsRequired()
                         .HasColumnType("text");
 
                     b.Property<long>("SizeBytes")
@@ -411,7 +414,10 @@ namespace OutPost2.Infrastructure.Data.Migrations
 
                     b.HasIndex("UserId", "UsedAt");
 
-                    b.ToTable("download_tickets", (string)null);
+                    b.ToTable("download_tickets", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_download_tickets_one_source", "(\"MessageId\" IS NULL) <> (\"IssueKey\" IS NULL)");
+                        });
                 });
 
             modelBuilder.Entity("OutPost2.Core.Files.StagedFile", b =>

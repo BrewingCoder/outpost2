@@ -48,7 +48,7 @@ resolved through the same named-connection model.
 | Calendar — scheduling | `check_availability` `suggest_meeting_times` |
 | People | `find_person` `list_contacts` `save_contact` `update_contact` |
 | Teams chats | `list_chats` `read_chat` `send_chat_message` |
-| Issues (YouTrack) | `create_issue` `get_issue` `update_issue` `search_issues` `comment_on_issue` `list_projects` `create_project` |
+| Issues (YouTrack) | `create_issue` `get_issue` `read_issue_attachment` `update_issue` `search_issues` `comment_on_issue` `list_projects` `create_project` |
 | Code (GitHub, Gitea, Forgejo) | `github_repositories` `github_repo_names` `github_issues` `github_pull_requests` `github_commits` `github_item` `github_triage` `github_files` `github_file` |
 | Files and jobs | `stage_file` `list_files` `check_queue` + a web approval queue |
 | Feedback | `report_friction` — the agent files its own bug reports mid-task |
