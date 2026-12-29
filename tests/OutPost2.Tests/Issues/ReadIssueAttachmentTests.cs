@@ -126,6 +126,80 @@ public sealed class ReadIssueAttachmentTests
         Assert.Equal("only.png", a!.Name);
     }
 
+    // ── removed files hold their numbers ─────────────────────────────────────
+
+    /// <summary>Five, with #2 since removed in YouTrack.</summary>
+    private static readonly IReadOnlyList<IssueAttachment> FiveOneRemoved =
+        Five.Select(a => a.Number == 2 ? a with { Removed = true } : a).ToList();
+
+    [Fact]
+    public void A_removed_number_is_refused_in_words_not_shifted_onto_another_file()
+    {
+        var (a, problem) = IssueTools.PickIssueAttachment(FiveOneRemoved, "2");
+
+        Assert.Null(a);
+        Assert.Contains("#2 was removed", problem);
+        Assert.DoesNotContain("spec.pdf", problem);       // not offered as if it were there
+        Assert.Contains("#3 image001.png", problem);
+    }
+
+    [Fact]
+    public void The_numbers_after_a_removed_file_still_pick_the_same_files()
+    {
+        foreach (var n in new[] { 1, 3, 4, 5 })
+            Assert.Equal(Five.Single(x => x.Number == n).Id, IssueTools.PickIssueAttachment(FiveOneRemoved, $"{n}").Attachment!.Id);
+    }
+
+    [Fact]
+    public void A_removed_file_is_not_picked_by_name()
+    {
+        var (a, problem) = IssueTools.PickIssueAttachment(FiveOneRemoved, "spec.pdf");
+
+        Assert.Null(a);
+        Assert.Contains("No attachment here is called", problem);
+    }
+
+    [Fact]
+    public void With_one_file_left_and_one_removed_no_selector_means_the_one_left()
+    {
+        var (a, _) = IssueTools.PickIssueAttachment([A(1, "gone.png") with { Removed = true }, A(2, "kept.png")], null);
+        Assert.Equal("kept.png", a!.Name);
+    }
+
+    [Fact]
+    public void An_attachment_id_picks_that_file()
+    {
+        var (a, problem) = IssueTools.PickIssueAttachment(Five, "12-4");
+        Assert.Null(problem);
+        Assert.Equal(4, a!.Number);
+
+        var (gone, why) = IssueTools.PickIssueAttachment(FiveOneRemoved, "12-2");
+        Assert.Null(gone);
+        Assert.Contains("removed", why);
+    }
+
+    [Fact]
+    public void Get_issue_does_not_list_a_removed_file_but_keeps_the_numbers()
+    {
+        var text = IssueTools.Describe(Issue(FiveOneRemoved));
+
+        Assert.Contains("4 attachments", text);
+        Assert.DoesNotContain("spec.pdf", text);
+        Assert.Contains("#5 page.html", text);
+    }
+
+    [Fact]
+    public async Task Reading_a_removed_number_fetches_nothing_and_mints_nothing()
+    {
+        var w = new World { Listed = FiveOneRemoved, Files = _ => new IssueAttachmentFile("spec.pdf", "application/pdf", Png) };
+
+        var r = await w.Tools().ReadIssueAttachment("OP2-900", "2");
+
+        Assert.Contains("removed", AllText(r));
+        Assert.Empty(w.Opened);
+        Assert.Empty(w.Minted);
+    }
+
     [Fact]
     public void Names_in_a_refusal_are_scrubbed()
     {

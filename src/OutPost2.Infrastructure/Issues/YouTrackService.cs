@@ -46,9 +46,10 @@ public sealed record IssueDetail(
 /// One file on an issue or on one of its comments (OP2-307).
 /// <para>
 /// <see cref="Number"/> is the selector <c>read_issue_attachment</c> takes, so it has to mean
-/// the same thing from one call to the next: attachments are numbered oldest first across
-/// the issue AND its comments, so a file added later is appended rather than shifting every
-/// number after it.
+/// the same thing from one call to the next: attachments are numbered in id order across the
+/// issue AND its comments, removed ones included, so a file added later is appended and a
+/// file removed keeps its number rather than shifting every number after it. See
+/// <see cref="YouTrackService.NumberAttachments"/>.
 /// </para>
 /// <para>
 /// Deliberately carries no link. YouTrack's <c>url</c> is signed — a bearer credential for
@@ -58,11 +59,16 @@ public sealed record IssueDetail(
 /// </summary>
 /// <param name="CommentNumber">Position of the comment it is on, #1 being the oldest; null when it is on the issue itself.</param>
 /// <param name="OnUnlistedComment">On a comment that is not in the issue's comment list, so it has no number to give.</param>
+/// <param name="Removed">
+/// YouTrack still reports it with <c>removed: true</c>. It keeps its number so the others do
+/// not move, but it is not listed and cannot be opened.
+/// </param>
 public sealed record IssueAttachment(
     int Number, string Id, string Name, string? MimeType, long SizeBytes,
     string? Author, DateTimeOffset? Created,
     int? CommentNumber,
-    bool OnUnlistedComment = false)
+    bool OnUnlistedComment = false,
+    bool Removed = false)
 {
     public string HumanSize => SizeBytes switch
     {
@@ -259,9 +265,28 @@ public sealed partial class YouTrackService(
     /// installed version reports it, and one on a comment says which comment.
     /// </para>
     /// <para>
-    /// Numbered oldest first, ties broken by id, so the number of a file does not change
-    /// when another is added. Removed files are left out: YouTrack keeps them with
-    /// <c>removed: true</c>, and listing one would offer a file nobody can open.
+    /// Numbered in id order, compared as numbers part by part (<c>12-3</c> before
+    /// <c>12-21</c>), over EVERY entry YouTrack reports — removed ones included. That is what
+    /// keeps a <c>#3</c> copied from <c>get_issue</c> pointing at the same file later:
+    /// </para>
+    /// <list type="bullet">
+    /// <item>Removing a file does not renumber the ones after it. Removed entries keep their
+    /// number and are marked <see cref="IssueAttachment.Removed"/>; callers hide them and
+    /// refuse to open them.</item>
+    /// <item>Adding a file appends it. YouTrack gives attachments ids from one increasing
+    /// sequence, so a new file always sorts last. Checked read-only against the lab instance
+    /// (2026.1) on 2026-12-29: 50 attachments over 8 issues, all of type 12, and id order
+    /// matched <c>created</c> order with no inversions — 25 neighbours shared a timestamp
+    /// to the millisecond (files uploaded together), which a created-first order could
+    /// only have split by id anyway.</item>
+    /// <item>A missing <c>created</c> changes nothing. Ordering by date with undated files
+    /// last, as before, moved every undated file down a place each time a dated one
+    /// arrived.</item>
+    /// </list>
+    /// <para>
+    /// What would still shift numbers is YouTrack dropping an entry from the list entirely
+    /// rather than marking it removed; the lab had no removed attachment to check that
+    /// against. The id is also accepted as a selector, and that never moves.
     /// </para>
     /// </summary>
     private static IReadOnlyList<IssueAttachment> NumberAttachments(
@@ -274,7 +299,7 @@ public sealed partial class YouTrackService(
         var seen = new Dictionary<string, (YtAttachment A, string? CommentId)>(StringComparer.Ordinal);
         void Add(YtAttachment a, string? commentId)
         {
-            if (string.IsNullOrWhiteSpace(a.Id) || a.Removed == true) return;
+            if (string.IsNullOrWhiteSpace(a.Id)) return;
 
             // The comment's own list is the better source of which comment it is on.
             if (seen.TryGetValue(a.Id, out var had) && (had.CommentId is not null || commentId is null)) return;
@@ -287,8 +312,8 @@ public sealed partial class YouTrackService(
                 Add(a, cm.Id is { Length: > 0 } id ? id : "?");
 
         return seen.Values
-            .OrderBy(x => x.A.Created is > 0 ? x.A.Created.Value : long.MaxValue)
-            .ThenBy(x => x.A.Id, IdOrder.Instance)
+            .OrderBy(x => x.A.Id, IdOrder.Instance)
+            .ThenBy(x => x.A.Id, StringComparer.Ordinal)   // "12-03" and "12-3": still one order
             .Select((x, n) =>
             {
                 int? onComment = x.CommentId is not null && commentNumber.TryGetValue(x.CommentId, out var cn)
@@ -296,7 +321,8 @@ public sealed partial class YouTrackService(
                 return new IssueAttachment(
                     n + 1, x.A.Id, x.A.Name is { Length: > 0 } name ? name : "(unnamed)",
                     x.A.MimeType, x.A.Size ?? 0, x.A.Author?.Describe(), Moment(x.A.Created),
-                    onComment, OnUnlistedComment: x.CommentId is not null && onComment is null);
+                    onComment, OnUnlistedComment: x.CommentId is not null && onComment is null,
+                    Removed: x.A.Removed == true);
             })
             .ToList();
     }

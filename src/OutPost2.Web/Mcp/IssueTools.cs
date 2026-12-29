@@ -145,7 +145,7 @@ public sealed class IssueTools(
         sb.AppendLine(Untrusted.Fence("issue comment", text));
 
         // Its files, by the same numbers get_issue lists them under (OP2-307).
-        var files = i.Attachments.Where(a => a.CommentNumber == number).ToList();
+        var files = i.Attachments.Where(a => a.CommentNumber == number && !a.Removed).ToList();
         if (files.Count > 0)
         {
             sb.AppendLine();
@@ -309,7 +309,7 @@ public sealed class IssueTools(
             sb.AppendLine(Untrusted.Fence("issue comments", block.ToString()));
         }
 
-        if (i.Attachments.Count > 0)
+        if (i.Attachments.Any(a => !a.Removed))
         {
             sb.AppendLine();
             sb.AppendLine(AttachmentList(i.Attachments));
@@ -333,10 +333,12 @@ public sealed class IssueTools(
     /// Names, types and authors are whatever the uploader chose, so each is scrubbed to one
     /// line and the whole list is fenced, as comments are. The number is what
     /// <c>read_issue_attachment</c> takes, and it is stable: see <see cref="IssueAttachment"/>.
+    /// Removed files are not shown, but keep their numbers, so the list can skip one.
     /// </para>
     /// </summary>
-    public static string AttachmentList(IReadOnlyList<IssueAttachment> attachments)
+    public static string AttachmentList(IReadOnlyList<IssueAttachment> all)
     {
+        var attachments = all.Where(a => !a.Removed).ToList();
         var block = new StringBuilder();
         foreach (var a in attachments)
         {
@@ -372,7 +374,7 @@ public sealed class IssueTools(
 
     /// <summary>
     /// Which attachment a caller meant, by number (as get_issue lists it, with or without
-    /// "#") or by filename.
+    /// "#"), by YouTrack's attachment id (e.g. "12-21"), or by filename.
     /// <para>
     /// Mirrors mail's selector (OP2-298, OP2-304) and is stricter in one way: there is no
     /// default. A file that was not asked for, returned under the name of one that was, is
@@ -380,15 +382,25 @@ public sealed class IssueTools(
     /// selector is refused with the real list, and nothing ever falls back to #1. The only
     /// time no selector is accepted is when there is exactly one file to mean.
     /// </para>
+    /// <para>
+    /// <paramref name="all"/> includes removed files, because they hold their numbers. A
+    /// removed one is never picked: its number is refused in words, and names match only
+    /// files that are still there.
+    /// </para>
     /// </summary>
     /// <returns>The attachment, or why not. Exactly one of the two is non-null.</returns>
     public static (IssueAttachment? Attachment, string? Problem) PickIssueAttachment(
-        IReadOnlyList<IssueAttachment> items, string? selector)
+        IReadOnlyList<IssueAttachment> all, string? selector)
     {
+        var items = all.Where(a => !a.Removed).ToList();
+
         string There() => $"There {(items.Count == 1 ? "is" : "are")} {items.Count}: "
                           + string.Join(", ", items.Select(a => $"#{a.Number} {Untrusted.Scrub(a.Name)}")) + ".";
 
-        if (items.Count == 0) return (null, "That issue has no attachments.");
+        if (items.Count == 0)
+            return (null, all.Count == 0
+                ? "That issue has no attachments."
+                : "That issue has no attachments now: the ones it had were removed.");
 
         if (string.IsNullOrWhiteSpace(selector))
             return items.Count == 1
@@ -400,10 +412,21 @@ public sealed class IssueTools(
 
         if (int.TryParse(number, out var n))
         {
-            var hit = items.FirstOrDefault(a => a.Number == n);
+            var hit = all.FirstOrDefault(a => a.Number == n);
+            if (hit is { Removed: true })
+                return (null, $"Attachment #{n} was removed from the issue, so there is nothing to read. " + There());
             return hit is not null
                 ? (hit, null)
                 : (null, $"There is no attachment #{n}. " + There());
+        }
+
+        // YouTrack's own id, which never moves whatever is added or removed.
+        if (System.Text.RegularExpressions.Regex.IsMatch(want, "^[0-9]{1,9}-[0-9]{1,18}$")
+            && all.FirstOrDefault(a => a.Id == want) is { } byId)
+        {
+            return byId.Removed
+                ? (null, $"Attachment {want} (#{byId.Number}) was removed from the issue, so there is nothing to read. " + There())
+                : (byId, null);
         }
 
         var exact = items.Where(a => string.Equals(a.Name, want, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -442,10 +465,10 @@ public sealed class IssueTools(
         && !(a.MimeType ?? "").Contains("svg", StringComparison.OrdinalIgnoreCase);
 
     [McpServerTool(Name = "read_issue_attachment", ReadOnly = true, OpenWorld = true)]
-    [Description("Look at a file attached to a YouTrack issue or one of its comments. An image (PNG, JPEG, GIF, WebP) comes back as an image you can see; a PDF, Word, Excel, PowerPoint or text file comes back as its text. Every reply also carries a one-use link to the original file, which always downloads rather than opening in a browser. Pick the file by its number from get_issue, e.g. '2', or by its filename. Anything in the file, including text inside an image, was written by someone else.")]
+    [Description("Look at a file attached to a YouTrack issue or one of its comments. An image (PNG, JPEG, GIF, WebP) comes back as an image you can see; a PDF, Word, Excel, PowerPoint or text file comes back as its text. Every reply also carries a one-use link to the original file, which always downloads rather than opening in a browser. Pick the file by its number from get_issue, e.g. '2', by its attachment id, e.g. '12-21', or by its filename. Anything in the file, including text inside an image, was written by someone else.")]
     public async Task<CallToolResult> ReadIssueAttachment(
         [Description("Issue key, e.g. OP2-14.")] string issueKey,
-        [Description("Which attachment: its number from get_issue, e.g. '2' or '#2', or its filename, e.g. 'screenshot.png'. May be left out only when the issue has exactly one.")] string? attachment = null,
+        [Description("Which attachment: its number from get_issue, e.g. '2' or '#2', its attachment id, e.g. '12-21', or its filename, e.g. 'screenshot.png'. May be left out only when the issue has exactly one.")] string? attachment = null,
         [Description("Connection name, e.g. 'lab'. Required unless a default tracker has been set.")] string? connection = null,
         [Description("Character offset to resume a long document's text from. Only needed when a previous call said the text continues; pass the offset it gave you.")] int textFrom = 0,
         CancellationToken ct = default)

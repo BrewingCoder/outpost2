@@ -89,15 +89,16 @@ public sealed class IssueAttachmentServiceTests
     /// <summary>
     /// An issue with two files of its own, one on its second comment that the issue's list
     /// ALSO reports (with a comment reference), one only on the first comment's list, and a
-    /// removed one. Created times deliberately out of order.
+    /// removed one. Listed in no particular order; ids and times agree, as they do on a
+    /// real instance (see <c>NumberAttachments</c>).
     /// </summary>
-    private static string Listing() => $$"""
+    private static string Listing(bool deletedIsRemoved = true) => $$"""
         {"idReadable":"OP2-900",
          "attachments":[
-           {{Att("12-5", "later.pdf", 5000, mime: "application/pdf")}},
+           {{Att("12-5", "later.pdf", 3000, mime: "application/pdf")}},
            {{Att("12-1", "first.png", 1000)}},
            {{Att("12-9", "on-second-comment.png", 4000, comment: "7-2")}},
-           {{Att("12-7", "deleted.png", 1500, removed: true)}}
+           {{Att("12-7", "deleted.png", 3500, removed: deletedIsRemoved)}}
          ],
          "comments":[
            {"id":"7-1","attachments":[{{Att("12-3", "on-first-comment.txt", 2000, mime: "text/plain")}}]},
@@ -113,14 +114,15 @@ public sealed class IssueAttachmentServiceTests
         var list = await svc.ListIssueAttachmentsAsync(Conn, "OP2-900");
 
         Assert.NotNull(list);
-        Assert.Equal(["first.png", "on-first-comment.txt", "on-second-comment.png", "later.pdf"],
+        Assert.Equal(["first.png", "on-first-comment.txt", "later.pdf", "deleted.png", "on-second-comment.png"],
             list.Select(a => a.Name));
-        Assert.Equal([1, 2, 3, 4], list.Select(a => a.Number));
+        Assert.Equal([1, 2, 3, 4, 5], list.Select(a => a.Number));
+        Assert.Equal([false, false, false, true, false], list.Select(a => a.Removed));
 
         Assert.Null(list[0].CommentNumber);
         Assert.Equal(1, list[1].CommentNumber);
-        Assert.Equal(2, list[2].CommentNumber);
-        Assert.Null(list[3].CommentNumber);
+        Assert.Null(list[2].CommentNumber);
+        Assert.Equal(2, list[4].CommentNumber);
 
         Assert.Equal("Ada Example", list[0].Author);
         Assert.Equal("text/plain", list[1].MimeType);
@@ -128,13 +130,45 @@ public sealed class IssueAttachmentServiceTests
     }
 
     [Fact]
-    public async Task A_removed_attachment_is_not_listed()
+    public async Task A_removed_attachment_keeps_its_number_and_is_marked_removed()
     {
         var (svc, _, _) = Service(_ => Json(Listing()));
 
         var list = await svc.ListIssueAttachmentsAsync(Conn, "OP2-900");
 
-        Assert.DoesNotContain(list!, a => a.Name == "deleted.png");
+        var gone = Assert.Single(list!, a => a.Name == "deleted.png");
+        Assert.True(gone.Removed);
+        Assert.Equal(4, gone.Number);
+    }
+
+    [Fact]
+    public async Task Removing_a_file_does_not_renumber_the_ones_after_it()
+    {
+        // The review's case: a #5 copied from get_issue, then #4 is removed. Before, removed
+        // files were dropped before numbering, so #5 became #4 and "#5" opened nothing — or,
+        // with one more file on the issue, a different file.
+        var before = await Service(_ => Json(Listing(deletedIsRemoved: false))).Svc.ListIssueAttachmentsAsync(Conn, "OP2-900");
+        var after = await Service(_ => Json(Listing(deletedIsRemoved: true))).Svc.ListIssueAttachmentsAsync(Conn, "OP2-900");
+
+        Assert.Equal(before!.Select(a => (a.Id, a.Number)), after!.Select(a => (a.Id, a.Number)));
+        Assert.Equal(5, after.Single(a => a.Name == "on-second-comment.png").Number);
+    }
+
+    [Fact]
+    public async Task An_undated_file_keeps_its_number_when_a_dated_one_arrives()
+    {
+        // No created at all on 12-2. Ordered by date with undated last, it was #2 and then
+        // became #3 when 12-3 arrived.
+        var undated = """{"id":"12-2","name":"undated.png","size":1,"mimeType":"image/png","removed":false}""";
+        var before = $$"""{"attachments":[{{Att("12-1", "a.png", 1000)}},{{undated}}],"comments":[]}""";
+        var after = $$"""{"attachments":[{{Att("12-1", "a.png", 1000)}},{{undated}},{{Att("12-3", "c.png", 3000)}}],"comments":[]}""";
+
+        var one = await Service(_ => Json(before)).Svc.ListIssueAttachmentsAsync(Conn, "OP2-1");
+        var two = await Service(_ => Json(after)).Svc.ListIssueAttachmentsAsync(Conn, "OP2-1");
+
+        Assert.Equal(2, one!.Single(a => a.Id == "12-2").Number);
+        Assert.Equal(2, two!.Single(a => a.Id == "12-2").Number);
+        Assert.Equal(3, two!.Single(a => a.Id == "12-3").Number);
     }
 
     [Fact]
@@ -147,7 +181,7 @@ public sealed class IssueAttachmentServiceTests
 
         foreach (var a in before!)
             Assert.Equal(a.Number, after!.Single(x => x.Id == a.Id).Number);
-        Assert.Equal(5, after!.Single(x => x.Name == "newest.png").Number);
+        Assert.Equal(6, after!.Single(x => x.Name == "newest.png").Number);
     }
 
     [Fact]
@@ -191,7 +225,8 @@ public sealed class IssueAttachmentServiceTests
         var i = await svc.GetIssueAsync(Conn, "OP2-900");
 
         Assert.NotNull(i);
-        Assert.Equal(4, i.Attachments.Count);
+        Assert.Equal(5, i.Attachments.Count);
+        Assert.Equal(4, i.Attachments.Count(a => !a.Removed));
         Assert.Equal(2, i.Attachments.Single(a => a.Name == "on-second-comment.png").CommentNumber);
         Assert.DoesNotContain("url", Uri.UnescapeDataString(http.Requests.Single().RequestUri!.Query)
             .Replace("idReadable", "").Replace("customFields", ""));
