@@ -22,8 +22,8 @@ namespace OutPost2.Tests.Issues;
 /// <para>
 /// What is pinned is the wire format of both upload forms, and the rules: every file reported
 /// on its own, nothing called attached that YouTrack did not accept, unknown names refused
-/// before anything is sent, YouTrack's size limit said plainly, and a lost answer checked
-/// before anything is sent again.
+/// before anything is sent, YouTrack's size limit said plainly, and a lost answer looked
+/// for — a few times, without sleeping here — and never followed by a second send.
 /// </para>
 /// </summary>
 public sealed class AttachToIssueTests
@@ -42,6 +42,9 @@ public sealed class AttachToIssueTests
     private sealed class Tracker(Func<Req, HttpResponseMessage> respond) : HttpMessageHandler
     {
         public List<Req> Requests { get; } = [];
+
+        /// <summary>Every wait the service asked for after a lost answer. Recorded, never slept.</summary>
+        public List<TimeSpan> Waits { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
         {
@@ -98,10 +101,20 @@ public sealed class AttachToIssueTests
         return store;
     }
 
+    /// <summary>Three looks after a lost answer, as in production, but waited instantly.</summary>
+    private static readonly TimeSpan[] Checks = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(12)];
+
+    private static YouTrackService NewService(Tracker http) =>
+        new(new OneClient(http), Store(Conn()), NullLogger<YouTrackService>.Instance)
+        {
+            LostAnswerChecks = Checks,
+            Wait = (d, _) => { lock (http.Waits) http.Waits.Add(d); return Task.CompletedTask; },
+        };
+
     private static (YouTrackService Service, Tracker Http) Service(Func<Req, HttpResponseMessage> respond)
     {
         var http = new Tracker(respond);
-        return (new YouTrackService(new OneClient(http), Store(Conn()), NullLogger<YouTrackService>.Instance), http);
+        return (NewService(http), http);
     }
 
     private static AttachmentToSend File(string name, int size, string type = "image/png", DateTimeOffset? staged = null)
@@ -120,13 +133,37 @@ public sealed class AttachToIssueTests
     /// </summary>
     private sealed class FakeYouTrack
     {
+        /// <summary>The token's own user, as /api/users/me reports it.</summary>
+        public const string Me = "1-7";
+
         public List<(string Id, string Name, long Size, long Created, string? Comment)> Attachments { get; } = [];
-        public List<(string Id, string Text, long Created)> Comments { get; } = [];
+        public List<(string Id, string Text, long Created, string Author)> Comments { get; } = [];
         public long? Limit { get; set; } = 10 * 1024 * 1024;
         public Func<Req, int, HttpResponseMessage?>? OnUpload { get; set; }
+        public Func<Req, int, HttpResponseMessage?>? OnComment { get; set; }
         public Func<Req, HttpResponseMessage?>? OnIssue { get; set; }
         public Func<string, string>? Rename { get; set; }
-        private int _uploads, _ids = 100;
+
+        /// <summary>
+        /// For an upload or comment whose answer is lost: how many looks it takes before it
+        /// shows up. 0 is "already there at the first look"; YouTrack still processing an
+        /// upload a gateway gave up on is 2 or 3.
+        /// </summary>
+        public int RevealAfterLooks { get; set; }
+
+        private readonly List<((string Id, string Name, long Size, long Created, string? Comment) A, int Left)> _pendingFiles = [];
+        private readonly List<((string Id, string Text, long Created, string Author) C, int Left)> _pendingComments = [];
+        private int _uploads, _comments, _ids = 100;
+
+        private void Look<T>(List<(T Item, int Left)> pending, List<T> into)
+        {
+            for (var k = pending.Count - 1; k >= 0; k--)
+            {
+                var (item, left) = pending[k];
+                if (left <= 1) { into.Add(item); pending.RemoveAt(k); }
+                else pending[k] = (item, left - 1);
+            }
+        }
 
         public HttpResponseMessage Respond(Req r)
         {
@@ -135,11 +172,15 @@ public sealed class AttachToIssueTests
                     ? Json($$"""{"systemSettings":{"maxUploadFileSize":{{l}},"$type":"SystemSettings"},"$type":"GlobalSettings"}""")
                     : Json("""{"error":"Forbidden","error_description":"Not allowed"}""", HttpStatusCode.Forbidden);
 
+            if (r.Method == HttpMethod.Get && r.Path == "/api/users/me")
+                return Json($$"""{"id":"{{Me}}","login":"tester","$type":"Me"}""");
+
             if (r.Method == HttpMethod.Get && r.Path == "/api/issues/OP2-14")
             {
                 if (OnIssue?.Invoke(r) is { } custom) return custom;
+                Look(_pendingComments, Comments);
                 var comments = string.Join(",", Comments.Select(c =>
-                    $$"""{"id":"{{c.Id}}","text":{{System.Text.Json.JsonSerializer.Serialize(c.Text)}},"created":{{c.Created}},"deleted":false}"""));
+                    $$"""{"id":"{{c.Id}}","text":{{System.Text.Json.JsonSerializer.Serialize(c.Text)}},"created":{{c.Created}},"deleted":false,"author":{"id":"{{c.Author}}"},"attachments":[{{string.Join(",", Attachments.Where(a => a.Comment == c.Id).Select(a => $$"""{"id":"{{a.Id}}","name":"{{a.Name}}","size":{{a.Size}},"removed":false}"""))}}]}"""));
                 return Json($$"""{"id":"2-14","idReadable":"OP2-14","comments":[{{comments}}]}""");
             }
 
@@ -150,7 +191,17 @@ public sealed class AttachToIssueTests
             {
                 var text = System.Text.Json.JsonDocument.Parse(r.Body).RootElement.GetProperty("text").GetString()!;
                 var id = $"4-{_ids++}";
-                Comments.Add((id, text, Ms(DateTimeOffset.UtcNow)));
+                var made = (id, text, Ms(DateTimeOffset.UtcNow), Me);
+
+                var custom = OnComment?.Invoke(r, ++_comments);
+                if (custom is { StatusCode: HttpStatusCode.Accepted }) // stored, answer lost
+                {
+                    if (RevealAfterLooks > 0) _pendingComments.Add((made, RevealAfterLooks)); else Comments.Add(made);
+                    return Lost();
+                }
+                if (custom is not null) return custom;
+
+                Comments.Add(made);
                 return Json($$"""{"id":"{{id}}","$type":"IssueComment"}""");
             }
 
@@ -161,6 +212,7 @@ public sealed class AttachToIssueTests
                 var comment = commentMatch.Success ? commentMatch.Groups[1].Value : null;
                 if (r.Method == HttpMethod.Get)
                 {
+                    Look(_pendingFiles, Attachments);
                     var on = Attachments.Where(a => comment is null || a.Comment == comment);
                     return Json("[" + string.Join(",", on.Select(a =>
                         $$"""{"id":"{{a.Id}}","name":"{{a.Name}}","size":{{a.Size}},"created":{{a.Created}},"removed":false,"comment":{{(a.Comment is null ? "null" : $"{{\"id\":\"{a.Comment}\"}}")}},"$type":"IssueAttachment"}""")) + "]");
@@ -176,7 +228,8 @@ public sealed class AttachToIssueTests
                 var custom = OnUpload?.Invoke(r, n);
                 if (custom is { StatusCode: HttpStatusCode.Accepted }) // the marker for "stored, answer lost"
                 {
-                    Attachments.Add((id, stored, part.Bytes.Length, Ms(DateTimeOffset.UtcNow), comment));
+                    var landed = (id, stored, (long)part.Bytes.Length, Ms(DateTimeOffset.UtcNow), comment);
+                    if (RevealAfterLooks > 0) _pendingFiles.Add((landed, RevealAfterLooks)); else Attachments.Add(landed);
                     return Lost();
                 }
                 if (custom is not null) return custom;
@@ -411,46 +464,109 @@ public sealed class AttachToIssueTests
     }
 
     [Fact]
-    public async Task A_timeout_where_nothing_arrived_is_retried_once_after_looking()
+    public async Task A_timeout_where_nothing_arrived_is_never_sent_again_and_is_reported_unknown()
     {
         var (svc, http, yt) = Fake();
         yt.OnUpload = (_, n) => n == 1 ? Lost() : null;
 
         var report = await svc.AttachAsync(Conn(), "OP2-14", [File("shot.png", 500)], null);
 
-        Assert.Equal(2, http.Posts("/attachments").Count);
-        Assert.Single(yt.Attachments);
-        Assert.Equal(AttachmentOutcome.Attached, report.Files.Single().Outcome);
+        Assert.Single(http.Posts("/attachments"));
+        Assert.Empty(yt.Attachments);
+        var r = report.Files.Single();
+        Assert.Equal(AttachmentOutcome.Unknown, r.Outcome);
+        Assert.Contains("not sent again", r.Reason);
+        Assert.Contains("Check get_issue before trying again", r.Reason);
+
+        // Looked three times after the lost answer, waiting the configured backoff first.
+        var post = http.Requests.FindIndex(x => x.Method == HttpMethod.Post);
+        Assert.Equal(3, http.Requests.Skip(post + 1)
+            .Count(x => x.Method == HttpMethod.Get && x.Path == "/api/issues/OP2-14/attachments"));
+        Assert.Equal(Checks, http.Waits);
+
+        var said = IssueTools.DescribeAttachments(report, "lab");
+        Assert.Contains("\"shot.png\" (500 B): MAY OR MAY NOT be attached", said);
+        Assert.Contains("Check get_issue before trying again", said);
+        Assert.DoesNotContain("Attached 1", said);
     }
 
     [Fact]
-    public async Task Two_lost_answers_with_nothing_there_are_reported_as_not_attached_never_as_attached()
+    public async Task A_file_that_lands_after_the_first_look_is_found_and_not_sent_twice()
     {
+        // The review's case: a 524 while YouTrack was still storing the upload. It is not
+        // on the issue at the first look, only at the second. Looking once and re-sending
+        // put it there twice.
         var (svc, http, yt) = Fake();
-        yt.OnUpload = (_, _) => Lost();
+        yt.RevealAfterLooks = 2;
+        yt.OnUpload = (_, n) => n == 1 ? StoredThenLost() : null;
 
         var report = await svc.AttachAsync(Conn(), "OP2-14", [File("shot.png", 500)], null);
 
-        Assert.Equal(2, http.Posts("/attachments").Count);
+        Assert.Single(http.Posts("/attachments"));
+        Assert.Single(yt.Attachments);
         var r = report.Files.Single();
-        Assert.Equal(AttachmentOutcome.Refused, r.Outcome);
-        Assert.Contains("twice", r.Reason);
-        Assert.Contains("NOT attached", IssueTools.DescribeAttachments(report, "lab"));
+        Assert.Equal(AttachmentOutcome.Attached, r.Outcome);
+        Assert.Contains("confirmed by looking", r.Reason);
+        Assert.Equal(Checks[..2], http.Waits);   // stopped looking once it was there
     }
 
     [Fact]
     public async Task A_gateway_timeout_is_treated_as_a_lost_answer_not_a_refusal()
     {
         // Cloudflare's 524: the origin was still working when the proxy stopped waiting.
-        var (svc2, http2, yt2) = Fake();
-        yt2.OnUpload = (_, n) => n == 1 ? new HttpResponseMessage((HttpStatusCode)524) : null;
+        var (svc, http, yt) = Fake();
+        yt.OnUpload = (_, n) => n == 1 ? new HttpResponseMessage((HttpStatusCode)524) : null;
 
-        var report = await svc2.AttachAsync(Conn(), "OP2-14", [File("shot.png", 500)], null);
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("shot.png", 500)], null);
 
-        // Not stored on the first try, so looking finds nothing and it is sent once more.
-        Assert.Equal(2, http2.Posts("/attachments").Count);
-        Assert.Single(yt2.Attachments);
+        // Not stored, so the looks find nothing — and it is still not sent again.
+        Assert.Single(http.Posts("/attachments"));
+        Assert.Empty(yt.Attachments);
+        var r = report.Files.Single();
+        Assert.Equal(AttachmentOutcome.Unknown, r.Outcome);
+        Assert.Contains("HTTP 524", r.Reason);
+    }
+
+    [Fact]
+    public void Production_looks_three_times_over_about_twenty_seconds()
+    {
+        var waits = YouTrackService.DefaultLostAnswerChecks;
+        Assert.Equal(3, waits.Count);
+        Assert.InRange(waits.Aggregate(TimeSpan.Zero, (a, b) => a + b).TotalSeconds, 15, 25);
+        Assert.True(waits.Zip(waits.Skip(1)).All(p => p.Second >= p.First), "backoff should not shrink");
+    }
+
+    [Fact]
+    public async Task A_lost_comment_answer_is_looked_for_and_the_comment_is_never_posted_twice()
+    {
+        var (svc, http, yt) = Fake();
+        yt.RevealAfterLooks = 2;
+        yt.OnComment = (_, n) => n == 1 ? StoredThenLost() : null;
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10)], "Screens");
+
+        Assert.Single(http.Posts("/comments"));
+        var c = Assert.Single(yt.Comments);
+        Assert.Equal(c.Id, report.CommentId);
         Assert.Equal(AttachmentOutcome.Attached, report.Files.Single().Outcome);
+        Assert.All(yt.Attachments, a => Assert.Equal(c.Id, a.Comment));
+    }
+
+    [Fact]
+    public async Task A_lost_comment_that_never_shows_up_is_unknown_and_no_file_is_sent()
+    {
+        var (svc, http, yt) = Fake();
+        yt.OnComment = (_, _) => Lost();
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10), File("b.png", 20)], "Screens");
+
+        Assert.Single(http.Posts("/comments"));
+        Assert.Empty(http.Posts("/attachments"));
+        Assert.Contains("MAY OR MAY NOT have been added", report.Refusal);
+        Assert.Contains("check get_issue before trying again", report.Refusal);
+        Assert.Contains("No files were sent", report.Refusal);
+        Assert.All(report.Files, f => Assert.Equal(AttachmentOutcome.NotSent, f.Outcome));
+        Assert.Equal(Checks, http.Waits);
     }
 
     [Fact]
@@ -510,7 +626,7 @@ public sealed class AttachToIssueTests
         // got an answer, so the caller tries the whole call again.
         yt.OnUpload = (_, n) => n >= 2 ? Lost() : null;
         var first = await svc.AttachAsync(Conn(), "OP2-14", files, "Screens");
-        Assert.Equal([AttachmentOutcome.Attached, AttachmentOutcome.Refused], first.Files.Select(f => f.Outcome));
+        Assert.Equal([AttachmentOutcome.Attached, AttachmentOutcome.Unknown], first.Files.Select(f => f.Outcome));
         yt.OnUpload = null;
 
         var again = await svc.AttachAsync(Conn(), "OP2-14", files, "Screens");
@@ -579,7 +695,7 @@ public sealed class AttachToIssueTests
         var conn = Conn();
         var yt = new FakeYouTrack();
         var http = new Tracker(yt.Respond);
-        var svc = new YouTrackService(new OneClient(http), Store(conn), NullLogger<YouTrackService>.Instance);
+        var svc = NewService(http);
         var (staging, stub) = Staging(Staged("login screen", "login.png", 2048), Staged("error dialog", "error.png", 4096));
         var tools = new IssueTools(SignedIn(), Store(conn), svc, Stub<IDownloadTicketService>.Create(new()).Item1, new OutPost2.Infrastructure.Mail.AttachmentExtractor(NullLogger<OutPost2.Infrastructure.Mail.AttachmentExtractor>.Instance), new OutPost2.Web.PublicUrls("https://op2.example"), staging);
 
@@ -606,7 +722,7 @@ public sealed class AttachToIssueTests
         var conn = Conn();
         var yt = new FakeYouTrack();
         var http = new Tracker(yt.Respond);
-        var svc = new YouTrackService(new OneClient(http), Store(conn), NullLogger<YouTrackService>.Instance);
+        var svc = NewService(http);
         var (staging, stub) = Staging(Staged("login screen", "login.png", 2048));
         var tools = new IssueTools(SignedIn(), Store(conn), svc, Stub<IDownloadTicketService>.Create(new()).Item1, new OutPost2.Infrastructure.Mail.AttachmentExtractor(NullLogger<OutPost2.Infrastructure.Mail.AttachmentExtractor>.Instance), new OutPost2.Web.PublicUrls("https://op2.example"), staging);
 
@@ -660,7 +776,9 @@ public sealed class AttachToIssueTests
 
         var said = IssueTools.DescribeAttachments(report, "lab");
 
-        Assert.StartsWith("NOT everything was attached to OP2-14 on lab. 1 attached, 0 already there, 1 not attached:", said);
+        Assert.StartsWith("NOT everything was attached to OP2-14 on lab. 1 attached, 0 already there, 0 not attached, "
+                          + "1 MAY OR MAY NOT be attached:", said);
         Assert.Contains("\"b.png\" (20 B): MAY OR MAY NOT be attached", said);
+        Assert.Contains("Check get_issue before trying again", said);
     }
 }

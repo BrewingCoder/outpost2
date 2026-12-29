@@ -661,7 +661,7 @@ public sealed class IssueTools(
     }
 
     [McpServerTool(Name = "attach_to_issue", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = true)]
-    [Description("Attach staged files to a YouTrack issue: on the issue itself, or on a new comment that carries them when comment is given. Stage each file first with stage_file and pass the names it gave. Each file is reported separately with the name YouTrack stored it under, its size and where it is — use that stored name to show an image in a comment, as ![](name). Only a file reported as attached is on the issue. Calling again after a timeout is safe: a file already there from the earlier call is recognised and not sent twice.")]
+    [Description("Attach staged files to a YouTrack issue: on the issue itself, or on a new comment that carries them when comment is given. Stage each file first with stage_file and pass the names it gave. Each file is reported separately with the name YouTrack stored it under, its size and where it is — use that stored name to show an image in a comment, as ![](name). Only a file reported as attached is on the issue. If YouTrack's answer to an upload is lost, the file is never sent again: it is looked for for about twenty seconds and reported as attached only once seen there, otherwise as MAY OR MAY NOT be attached — then check get_issue before trying again, because it may still arrive. A file already on the issue from an earlier call is recognised and not sent twice.")]
     public async Task<string> AttachToIssue(
         [Description("Issue key, e.g. OP2-14.")] string issueKey,
         [Description("Names of staged files to attach, comma separated, as stage_file or list_files gave them, e.g. 'login screen, error dialog'.")] string files,
@@ -739,20 +739,22 @@ public sealed class IssueTools(
 
         var attached = r.Files.Count(f => f.Outcome == AttachmentOutcome.Attached);
         var already = r.Files.Count(f => f.Outcome == AttachmentOutcome.AlreadyThere);
-        var failed = r.Files.Count - attached - already;
+        var unknown = r.Files.Count(f => f.Outcome == AttachmentOutcome.Unknown);
+        var failed = r.Files.Count - attached - already - unknown;
         var where = r.CommentId is null
             ? ""
             : r.CommentReused ? ", on the comment an earlier call added" : ", on a new comment";
 
         var sb = new StringBuilder();
-        if (failed == 0 && already == 0)
+        if (failed == 0 && unknown == 0 && already == 0)
             sb.AppendLine($"Attached {Files(attached)} to {key} on {label}{where}:");
-        else if (failed == 0)
+        else if (failed == 0 && unknown == 0)
             sb.AppendLine($"All {Files(r.Files.Count)} are on {key} on {label}{where} — {attached} attached now, "
                           + $"{already} already there:");
         else
             sb.AppendLine($"NOT everything was attached to {key} on {label}{where}. "
-                          + $"{attached} attached, {already} already there, {failed} not attached:");
+                          + $"{attached} attached, {already} already there, {failed} not attached"
+                          + (unknown > 0 ? $", {unknown} MAY OR MAY NOT be attached" : "") + ":");
 
         foreach (var f in r.Files)
         {
@@ -772,12 +774,20 @@ public sealed class IssueTools(
             });
         }
 
+        if (unknown > 0)
+            // Said outright: calling again straight away is the one thing that can still
+            // attach a file twice, because it may land after the next call has looked.
+            sb.AppendLine("A file that MAY OR MAY NOT be attached was not sent again. Check get_issue before "
+                          + "trying again — YouTrack may still be storing it.");
+
         if (attached + already > 0)
             sb.AppendLine("To show an image in a comment, write ![](name) with the stored name above.");
         else if (r.CommentId is not null)
             // Said, not left to be discovered: the comment went up first, so it is there
             // even though nothing it was meant to carry is.
-            sb.AppendLine("The comment is on the issue without any of the files"
+            sb.AppendLine((unknown > 0
+                              ? "The comment is on the issue; whether the files above are on it is not known yet"
+                              : "The comment is on the issue without any of the files")
                           + (r.Link is null ? "." : $": {Untrusted.Scrub(r.Link)}"));
 
         return sb.ToString().TrimEnd();

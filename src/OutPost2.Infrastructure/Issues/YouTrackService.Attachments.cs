@@ -16,9 +16,12 @@ namespace OutPost2.Infrastructure.Issues;
 /// <para>
 /// The rules it exists to keep: refuse rather than half succeed, report every file on its
 /// own, never call a file attached that YouTrack did not accept, and never attach one twice.
-/// YouTrack has no idempotency key, so "twice" is prevented by looking before sending —
-/// before the first attempt, in case an earlier call already got it there, and after any
-/// attempt whose answer was lost, before trying again.
+/// YouTrack has no idempotency key, so "twice" is prevented by looking before sending, in
+/// case an earlier call already got it there — and by never sending again once an answer
+/// is lost. A timeout or a gateway's 502–504/520–524 does not mean YouTrack dropped the
+/// request: it may still be storing the file. So a lost answer is followed by a few looks
+/// with a short backoff (<see cref="LostAnswerChecks"/>), and if the file has not appeared
+/// by then it is reported as MAY OR MAY NOT be attached, never re-sent.
 /// </para>
 /// </summary>
 public sealed partial class YouTrackService
@@ -40,6 +43,47 @@ public sealed partial class YouTrackService
     private static readonly TimeSpan ClockSlack = TimeSpan.FromMinutes(10);
 
     private const string UploadAttachmentFields = "id,name,size,created,removed";
+
+    /// <summary>
+    /// The production wait before each look for a file or comment whose answer was lost:
+    /// three looks over about twenty seconds. Long enough for an upload a gateway gave up on
+    /// to finish landing; short enough that the call still answers while someone waits.
+    /// </summary>
+    public static readonly IReadOnlyList<TimeSpan> DefaultLostAnswerChecks =
+        [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6), TimeSpan.FromSeconds(12)];
+
+    /// <summary>The waits before each look after a lost answer. Settable so tests do not sleep.</summary>
+    public IReadOnlyList<TimeSpan> LostAnswerChecks { get; init; } = DefaultLostAnswerChecks;
+
+    /// <summary>How a wait is waited. Settable so tests can record the waits instead of sleeping them.</summary>
+    public Func<TimeSpan, CancellationToken, Task> Wait { get; init; } = static (d, ct) => Task.Delay(d, ct);
+
+    /// <summary>
+    /// Looks for something whose answer was lost, after each of the waits in
+    /// <see cref="LostAnswerChecks"/>, until <paramref name="look"/> finds it. Returns what was
+    /// found, and whether YouTrack answered any of the looks at all.
+    /// </summary>
+    private async Task<(T? Found, bool Answered)> LookAgainAsync<T>(
+        Func<CancellationToken, Task<(bool Answered, T? Found)>> look, CancellationToken ct) where T : class
+    {
+        IReadOnlyList<TimeSpan> waits = LostAnswerChecks.Count > 0 ? LostAnswerChecks : [TimeSpan.Zero];
+        var answered = false;
+        foreach (var wait in waits)
+        {
+            if (wait > TimeSpan.Zero) await Wait(wait, ct);
+            var (ok, found) = await look(ct);
+            answered |= ok;
+            if (found is not null) return (found, true);
+        }
+        return (null, answered);
+    }
+
+    private string LookedFor()
+    {
+        var n = Math.Max(1, LostAnswerChecks.Count);
+        var total = LostAnswerChecks.Aggregate(TimeSpan.Zero, (a, b) => a + b);
+        return $"after looking {n} time{(n == 1 ? "" : "s")} over {Math.Round(total.TotalSeconds):0} seconds";
+    }
 
     public async Task<AttachmentReport> AttachAsync(
         Connection c, string issueKey, IReadOnlyList<AttachmentToSend> files, string? comment,
@@ -176,72 +220,68 @@ public sealed partial class YouTrackService
         UploadResult Done(AttachmentOutcome o, StoredAttachment? s, string? why, string? stop = null) =>
             new(new AttachmentResult(f.FileName, f.SizeBytes, o, s, why), s, stop);
 
-        // Two tries at most. The second only ever follows a lost answer AND a look that
-        // found nothing, so it cannot put a second copy beside the first.
-        for (var attempt = 1; attempt <= 2; attempt++)
+        // One try, ever. A second send after a lost answer is exactly how a file ends up on
+        // the issue twice: the first may still be landing when the listing is read.
+        Stream body;
+        try { body = await f.Open(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            Stream body;
-            try { body = await f.Open(ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-            {
-                return Done(AttachmentOutcome.Refused, null,
-                    "the staged copy could not be read — it may have expired; stage it again");
-            }
-
-            var sent = await SendAsync(http, () => Multipart(target, f, body), UploadTimeout, ct);
-            await body.DisposeAsync();
-
-            string lost;
-            if (sent.Response is { } resp)
-            {
-                using (resp)
-                {
-                    if (resp.IsSuccessStatusCode)
-                    {
-                        var stored = (await ReadJsonAsync<List<YtUploadedAttachment>>(resp, ct))?.FirstOrDefault(a => a.Id is not null);
-                        if (stored is not null)
-                            return Done(AttachmentOutcome.Attached, Stored(stored), null);
-
-                        // Accepted, apparently, with nothing readable said about it: the
-                        // same position as a lost answer, so it is settled the same way.
-                        lost = "YouTrack accepted the upload but did not say what it stored";
-                    }
-                    else if (IsGateway(resp.StatusCode))
-                    {
-                        // A proxy giving up is not YouTrack refusing: Cloudflare's 524 in
-                        // particular means the origin was still working when it stopped waiting.
-                        lost = $"the gateway in front of YouTrack answered HTTP {(int)resp.StatusCode}";
-                    }
-                    else
-                    {
-                        var text = await ErrorTextAsync(resp, ct);
-                        var (why, stop) = Refusal(resp.StatusCode, text, f, limit);
-                        return Done(AttachmentOutcome.Refused, null, why, stop);
-                    }
-                }
-            }
-            else
-            {
-                lost = sent.Failure!;
-            }
-
-            // The answer was lost. Look before doing anything else.
-            var now = await ListAttachmentsAsync(http, target, issueLevel, ct);
-            if (now is null)
-                return Done(AttachmentOutcome.Unknown, null,
-                    $"{lost}, and YouTrack would not show what is on the issue afterwards, so it may or may not "
-                    + "have arrived — look at the issue before trying again");
-
-            if (Match(now, f, notBefore, claimed) is { } arrived)
-                return Done(AttachmentOutcome.Attached, Stored(arrived), $"confirmed by looking, after {lost}");
-
-            if (attempt == 2)
-                return Done(AttachmentOutcome.Refused, null,
-                    $"{lost}, twice, and it is not on the issue. Calling again is safe: a copy that "
-                    + "arrives late is recognised and not sent twice");
+            return Done(AttachmentOutcome.Refused, null,
+                "the staged copy could not be read — it may have expired; stage it again");
         }
 
-        throw new InvalidOperationException("unreachable");
+        var sent = await SendAsync(http, () => Multipart(target, f, body), UploadTimeout, ct);
+        await body.DisposeAsync();
+
+        string lost;
+        if (sent.Response is { } resp)
+        {
+            using (resp)
+            {
+                if (resp.IsSuccessStatusCode)
+                {
+                    var stored = (await ReadJsonAsync<List<YtUploadedAttachment>>(resp, ct))?.FirstOrDefault(a => a.Id is not null);
+                    if (stored is not null)
+                        return Done(AttachmentOutcome.Attached, Stored(stored), null);
+
+                    // Accepted, apparently, with nothing readable said about it: the
+                    // same position as a lost answer, so it is settled the same way.
+                    lost = "YouTrack accepted the upload but did not say what it stored";
+                }
+                else if (IsGateway(resp.StatusCode))
+                {
+                    // A proxy giving up is not YouTrack refusing: Cloudflare's 524 in
+                    // particular means the origin was still working when it stopped waiting.
+                    lost = $"the gateway in front of YouTrack answered HTTP {(int)resp.StatusCode}";
+                }
+                else
+                {
+                    var text = await ErrorTextAsync(resp, ct);
+                    var (why, stop) = Refusal(resp.StatusCode, text, f, limit);
+                    return Done(AttachmentOutcome.Refused, null, why, stop);
+                }
+            }
+        }
+        else
+        {
+            lost = sent.Failure!;
+        }
+
+        // The answer was lost. Look, a few times, and never send again.
+        var (arrived, answered) = await LookAgainAsync<YtUploadedAttachment>(async t =>
+        {
+            var now = await ListAttachmentsAsync(http, target, issueLevel, t);
+            return (now is not null, now is null ? null : Match(now, f, notBefore, claimed));
+        }, ct);
+
+        if (arrived is not null)
+            return Done(AttachmentOutcome.Attached, Stored(arrived), $"confirmed by looking, after {lost}");
+
+        return Done(AttachmentOutcome.Unknown, null, answered
+            ? $"{lost}, and it was not on the issue {LookedFor()}. YouTrack may still be processing it, "
+              + "so it was not sent again. Check get_issue before trying again"
+            : $"{lost}, and YouTrack would not show what is on the issue afterwards, so it was not sent "
+              + "again. Check get_issue before trying again");
     }
 
     /// <summary>Plain words for a refusal, and whether the files after it are worth trying.</summary>
@@ -397,65 +437,67 @@ public sealed partial class YouTrackService
 
     private sealed record CommentResult(string? Id, string? Refusal);
 
-    private static async Task<CommentResult> CreateCommentAsync(
+    private async Task<CommentResult> CreateCommentAsync(
         HttpClient http, string key, string text, DateTimeOffset notBefore, CancellationToken ct)
     {
-        for (var attempt = 1; attempt <= 2; attempt++)
-        {
-            var sent = await SendAsync(http,
-                () => new HttpRequestMessage(HttpMethod.Post, $"api/issues/{key}/comments?fields=id")
-                {
-                    Content = JsonContent.Create(new { text }),
-                },
-                LookupTimeout, ct);
-
-            string lost;
-            if (sent.Response is { } resp)
+        // One try, as for a file: a second POST after a lost answer is a second comment.
+        var sent = await SendAsync(http,
+            () => new HttpRequestMessage(HttpMethod.Post, $"api/issues/{key}/comments?fields=id")
             {
-                using (resp)
+                Content = JsonContent.Create(new { text }),
+            },
+            LookupTimeout, ct);
+
+        string lost;
+        if (sent.Response is { } resp)
+        {
+            using (resp)
+            {
+                if (resp.IsSuccessStatusCode
+                    && await ReadJsonAsync<YtAttachComment>(resp, ct) is { Id: { } id })
+                    return new CommentResult(id, null);
+
+                if (!resp.IsSuccessStatusCode && !IsGateway(resp.StatusCode))
                 {
-                    if (resp.IsSuccessStatusCode
-                        && await ReadJsonAsync<YtAttachComment>(resp, ct) is { Id: { } id })
-                        return new CommentResult(id, null);
-
-                    if (!resp.IsSuccessStatusCode && !IsGateway(resp.StatusCode))
-                    {
-                        var why = resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
-                            ? "YouTrack says this connection is not allowed to comment on the issue"
-                            : $"YouTrack would not add the comment: HTTP {(int)resp.StatusCode}"
-                              + Said(await ErrorTextAsync(resp, ct));
-                        return new CommentResult(null, why + ". Nothing was attached.");
-                    }
-
-                    lost = resp.IsSuccessStatusCode
-                        ? "YouTrack accepted the comment but did not say which it was"
-                        : $"the gateway in front of YouTrack answered HTTP {(int)resp.StatusCode}";
+                    var why = resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                        ? "YouTrack says this connection is not allowed to comment on the issue"
+                        : $"YouTrack would not add the comment: HTTP {(int)resp.StatusCode}"
+                          + Said(await ErrorTextAsync(resp, ct));
+                    return new CommentResult(null, why + ". Nothing was attached.");
                 }
-            }
-            else lost = sent.Failure!;
 
-            // Lost answer: look for it before making another.
+                lost = resp.IsSuccessStatusCode
+                    ? "YouTrack accepted the comment but did not say which it was"
+                    : $"the gateway in front of YouTrack answered HTTP {(int)resp.StatusCode}";
+            }
+        }
+        else lost = sent.Failure!;
+
+        // Lost answer: look for it, a few times, and never post it again.
+        var (there, answered) = await LookAgainAsync<string>(async t =>
+        {
             var again = await SendAsync(http,
                 () => new HttpRequestMessage(HttpMethod.Get,
                     $"api/issues/{key}?fields=comments(id,text,created,deleted)"),
-                LookupTimeout, ct);
+                LookupTimeout, t);
 
             YtAttachIssue? reread = null;
             if (again.Response is { } r2)
                 using (r2)
-                    if (r2.IsSuccessStatusCode) reread = await ReadJsonAsync<YtAttachIssue>(r2, ct);
+                    if (r2.IsSuccessStatusCode) reread = await ReadJsonAsync<YtAttachIssue>(r2, t);
 
-            if (reread is null)
-                return new CommentResult(null,
-                    $"Adding the comment failed ({lost}) and YouTrack would not show the comments afterwards, "
-                    + "so it may have been added without the files. Look at the issue before trying again. "
-                    + "Nothing was attached.");
+            return (reread is not null, reread is null ? null : FindComment(reread.Comments, text, notBefore));
+        }, ct);
 
-            if (FindComment(reread.Comments, text, notBefore) is { } there) return new CommentResult(there, null);
-        }
+        if (there is not null) return new CommentResult(there, null);
 
         return new CommentResult(null,
-            "YouTrack did not confirm the comment twice, and it is not on the issue. Nothing was attached.");
+            $"Adding the comment got no answer ({lost}), and "
+            + (answered
+                ? $"it was not on the issue {LookedFor()}. YouTrack may still be processing it, so it was not sent again. "
+                : "YouTrack would not show the comments afterwards. ")
+            + "The comment MAY OR MAY NOT have been added — check get_issue before trying again. "
+            + "No files were sent.");
     }
 
     private static async Task<long?> SizeLimitAsync(HttpClient http, CancellationToken ct)
