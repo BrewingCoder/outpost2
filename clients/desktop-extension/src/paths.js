@@ -115,6 +115,22 @@ export async function resolveInside(input, roots) {
   if (IS_WIN) p = normaliseWindowsInput(p);
 
   const absolute = path.resolve(roots[0].real, p);
+  const where = roots.map((r) => r.given).join(', ');
+  const outside = () =>
+    new Refusal(
+      `Refused: ${input} is not inside the allowed folder (${where}) once links and ".." are ` +
+        'resolved. This extension only uploads files from the folder(s) chosen in its settings.',
+    );
+
+  // Checked on the path as written BEFORE anything touches the filesystem. realpath on
+  // \\host\share\x opens an SMB connection to that host, and on Windows that hands it the
+  // user's NTLM credentials, so a UNC path chosen by the model must never reach it unless a
+  // configured folder is itself on that share. It also means the answer for a path outside
+  // the folders never depends on whether that path exists. realpath below stays the final
+  // word, because a link inside the folder can still point out of it.
+  if (!roots.some((r) => isInside(absolute, path.resolve(r.given)) || isInside(absolute, r.real))) {
+    throw outside();
+  }
 
   let real;
   try {
@@ -127,12 +143,6 @@ export async function resolveInside(input, roots) {
   }
 
   const root = roots.find((r) => isInside(real, r.real));
-  if (!root) {
-    const where = roots.map((r) => r.given).join(', ');
-    throw new Refusal(
-      `Refused: ${input} is not inside the allowed folder (${where}) once links and ".." are ` +
-        'resolved. This extension only uploads files from the folder(s) chosen in its settings.',
-    );
-  }
+  if (!root) throw outside();
   return { real, root, key: compareKey(real) };
 }

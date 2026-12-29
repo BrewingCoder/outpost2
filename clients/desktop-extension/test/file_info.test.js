@@ -1,6 +1,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createStager } from '../src/stager.js';
 import { compareKey } from '../src/paths.js';
@@ -49,6 +50,35 @@ describe('file_info', () => {
 
   test('refuses an absolute path outside the folder', async () => {
     refused(await stager.fileInfo(path.join(t.outside, 'secret.txt')), /not inside the allowed folder/);
+  });
+
+  test('answers the same for a missing and an existing file outside the folder', async () => {
+    const there = await stager.fileInfo(path.join(t.outside, 'secret.txt'));
+    const missing = await stager.fileInfo(path.join(t.outside, 'no-such-file.txt'));
+    refused(there, /not inside the allowed folder/);
+    refused(missing, /not inside the allowed folder/);
+    assert.doesNotMatch(missing.text, /There is no file/);
+  });
+
+  test('never hands a network path outside the folders to the filesystem', async () => {
+    // realpath on \\host\share opens an SMB connection, which on Windows sends the user's
+    // NTLM credentials to that host. The refusal has to come before any filesystem call.
+    const touched = [];
+    const realpath = fsp.realpath;
+    const stat = fsp.stat;
+    fsp.realpath = async (p, ...rest) => { touched.push(String(p)); return realpath(p, ...rest); };
+    fsp.stat = async (p, ...rest) => { touched.push(String(p)); return stat(p, ...rest); };
+    try {
+      for (const p of ['\\\\evil.example\\s\\a.png', '//evil.example/s/a.png',
+                       '\\\\?\\UNC\\evil.example\\s\\a.png', '\\\\evil.example@SSL\\s\\a.png']) {
+        refused(await stager.fileInfo(p), /not inside the allowed folder|not a usable path|device path|colon/);
+        refused(await stager.putFile(p, `${BASE}/files/stage/${'A'.repeat(43)}`), /./);
+      }
+    } finally {
+      fsp.realpath = realpath;
+      fsp.stat = stat;
+    }
+    assert.deepEqual(touched.filter((p) => /evil/i.test(p)), []);
   });
 
   test('refuses a sibling folder whose name merely starts with the allowed one', async () => {
