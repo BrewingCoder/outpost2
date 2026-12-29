@@ -1,0 +1,59 @@
+{
+  "manifest_version": "0.3",
+  "name": "outpost2-stage",
+  "display_name": "OutPost2 file staging",
+  "version": "0.1.0",
+  "description": "Uploads a file from a folder you choose to an OutPost2 one-use staging link, so Claude can attach it to mail or an issue.",
+  "long_description": "OutPost2's stage_file tool hands out a one-use link to PUT a file to. Claude in Claude Desktop cannot make HTTP requests, so this extension does the PUT for it.\n\nIt holds no credentials and never talks to OutPost2's MCP: the token in the link is its only authority. It only reads files inside the folder(s) you pick, only uploads over https to the OutPost2 server you configure, never follows redirects, and refuses to send a file that changed after it was described.",
+  "author": {
+    "name": "OutPost2"
+  },
+  "license": "Elastic-2.0",
+  "keywords": ["outpost2", "upload", "staging", "attachments"],
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.cjs",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.cjs",
+        "--base-url",
+        "${user_config.base_url}",
+        "--",
+        "${user_config.allowed_directories}"
+      ],
+      "env": {}
+    }
+  },
+  "tools": [
+    {
+      "name": "file_info",
+      "description": "Name, size and SHA-256 of a file in the allowed folder, for stage_file."
+    },
+    {
+      "name": "put_file",
+      "description": "PUT that file to an OutPost2 one-use staging link; returns OutPost2's real HTTP status and body."
+    }
+  ],
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  },
+  "user_config": {
+    "allowed_directories": {
+      "type": "directory",
+      "title": "Folders it may upload from",
+      "description": "Only files inside these folders can be uploaded. Links and \"..\" that lead outside them are refused.",
+      "multiple": true,
+      "required": true
+    },
+    "base_url": {
+      "type": "string",
+      "title": "OutPost2 address",
+      "description": "Your OutPost2 server, e.g. https://outpost.example.com. Uploads go to this server and nowhere else.",
+      "required": true
+    }
+  }
+}
