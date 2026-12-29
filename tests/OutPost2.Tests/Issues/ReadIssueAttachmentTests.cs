@@ -392,6 +392,49 @@ public sealed class ReadIssueAttachmentTests
     }
 
     [Fact]
+    public async Task Paging_a_long_document_mints_one_download_ticket_not_one_per_page()
+    {
+        // Tickets are capped at 50 per user, shared with mail, and live 15 minutes: a ticket
+        // per page let one long PDF lock the user out of downloads.
+        var body = string.Join("\n\n", Enumerable.Range(1, 4000).Select(i => $"Paragraph {i} of the spec."));
+        var w = new World { Files = _ => new IssueAttachmentFile("page.html", "text/plain", Encoding.UTF8.GetBytes(body)) };
+        var tools = w.Tools();
+
+        var first = AllText(await tools.ReadIssueAttachment("OP2-900", "5"));
+        Assert.Contains("/files/attachment/tok-12-5", first);
+
+        var from = 0;
+        var pages = 1;
+        var text = first;
+        while (System.Text.RegularExpressions.Regex.Match(text, @"textFrom: (\d+)") is { Success: true } m)
+        {
+            from = int.Parse(m.Groups[1].Value);
+            text = AllText(await tools.ReadIssueAttachment("OP2-900", "5", textFrom: from));
+            pages++;
+            Assert.DoesNotContain("/files/attachment/", text);
+            Assert.Contains(IssueTools.LinkGivenWithFirstPart, text);
+        }
+
+        Assert.True(pages >= 3, $"expected several pages, got {pages}");
+        Assert.Single(w.Minted);
+
+        // Past the end mints nothing either.
+        AllText(await tools.ReadIssueAttachment("OP2-900", "5", textFrom: body.Length + 10));
+        Assert.Single(w.Minted);
+    }
+
+    [Fact]
+    public async Task A_file_that_is_gone_by_the_time_it_is_fetched_mints_no_ticket()
+    {
+        var w = new World { Files = _ => null };
+
+        var r = await w.Tools().ReadIssueAttachment("OP2-900", "1");
+
+        Assert.Contains("no longer on the issue", AllText(r));
+        Assert.Empty(w.Minted);
+    }
+
+    [Fact]
     public async Task An_svg_is_never_shown_as_an_image_and_is_not_fetched()
     {
         var w = new World { Listed = [A(1, "logo.svg", "image/svg+xml")] };

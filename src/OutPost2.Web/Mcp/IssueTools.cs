@@ -465,7 +465,7 @@ public sealed class IssueTools(
         && !(a.MimeType ?? "").Contains("svg", StringComparison.OrdinalIgnoreCase);
 
     [McpServerTool(Name = "read_issue_attachment", ReadOnly = true, OpenWorld = true)]
-    [Description("Look at a file attached to a YouTrack issue or one of its comments. An image (PNG, JPEG, GIF, WebP) comes back as an image you can see; a PDF, Word, Excel, PowerPoint or text file comes back as its text. Every reply also carries a one-use link to the original file, which always downloads rather than opening in a browser. Pick the file by its number from get_issue, e.g. '2', by its attachment id, e.g. '12-21', or by its filename. Anything in the file, including text inside an image, was written by someone else.")]
+    [Description("Look at a file attached to a YouTrack issue or one of its comments. An image (PNG, JPEG, GIF, WebP) comes back as an image you can see; a PDF, Word, Excel, PowerPoint or text file comes back as its text. The reply also carries a one-use link to the original file, which always downloads rather than opening in a browser; when a long document is read in parts, only the first part carries it. Pick the file by its number from get_issue, e.g. '2', by its attachment id, e.g. '12-21', or by its filename. Anything in the file, including text inside an image, was written by someone else.")]
     public async Task<CallToolResult> ReadIssueAttachment(
         [Description("Issue key, e.g. OP2-14.")] string issueKey,
         [Description("Which attachment: its number from get_issue, e.g. '2' or '#2', its attachment id, e.g. '12-21', or its filename, e.g. 'screenshot.png'. May be left out only when the issue has exactly one.")] string? attachment = null,
@@ -490,12 +490,21 @@ public sealed class IssueTools(
                          + (a.Author is null ? "" : $", added by {Untrusted.Scrub(a.Author)}")
                          + (a.Created is { } at ? $" on {When(at)}" : "") + ".";
 
-            var link = await LinkAsync(c, issueKey, a, items, ct);
             var tooBig = a.SizeBytes > YouTrackService.MaxAttachmentBytes;
-
-            // Nothing is fetched that cannot be shown or read: the link is the whole answer.
             var image = LooksLikeImage(a);
             var readable = !image && extractor.CanExtract(a.Name, a.MimeType);
+
+            // A link is a download ticket, and tickets are capped per user — the same 50 that
+            // mail's save_attachment draws on — and live fifteen minutes. So one is minted
+            // only at the moment an answer carries it, and never for a later page of the same
+            // document: paging through a long PDF used to spend a ticket per page and could
+            // lock the user out of downloads altogether.
+            var laterPage = readable && textFrom > 0;
+            Task<string> Link() => laterPage
+                ? Task.FromResult(LinkGivenWithFirstPart)
+                : LinkAsync(c, issueKey, a, items, ct);
+
+            // Nothing is fetched that cannot be shown or read: the link is the whole answer.
             if (tooBig || (!image && !readable) || (image && a.SizeBytes > MaxInlineImageBytes))
             {
                 var why = tooBig
@@ -504,7 +513,7 @@ public sealed class IssueTools(
                         ? $"It is too large to show here ({a.HumanSize}); the link has the original."
                         : "I can't show or read this type here — I show PNG, JPEG, GIF and WebP images and read "
                           + "PDF, Word, Excel, PowerPoint and text files.";
-                return Said(header + "\n" + why + (tooBig ? "" : "\n\n" + link));
+                return Said(header + "\n" + why + (tooBig ? "" : "\n\n" + await Link()));
             }
 
             var file = await youtrack.OpenIssueAttachmentAsync(c, issueKey, a.Id, YouTrackService.MaxAttachmentBytes, ct);
@@ -515,7 +524,7 @@ public sealed class IssueTools(
                 var type = SniffImage(file.Bytes);
                 if (type is null || file.Bytes.LongLength > MaxInlineImageBytes)
                     return Said(header + "\nYouTrack calls this an image, but the file is not one I can show "
-                                + "(not PNG, JPEG, GIF or WebP) — so it is not shown.\n\n" + link);
+                                + "(not PNG, JPEG, GIF or WebP) — so it is not shown.\n\n" + await Link());
 
                 // An image cannot be fenced, and it can carry instructions written in the
                 // picture as easily as a comment can (OP2-307). So it is marked in words on
@@ -529,7 +538,7 @@ public sealed class IssueTools(
                             Text = header + "\n" + UntrustedImageNotice,
                         },
                         ImageContentBlock.FromBytes(file.Bytes, type),
-                        new TextContentBlock { Text = "[End of the attached image.]\n\n" + link },
+                        new TextContentBlock { Text = "[End of the attached image.]\n\n" + await Link() },
                     ],
                 };
             }
@@ -537,7 +546,7 @@ public sealed class IssueTools(
             using var stream = new MemoryStream(file.Bytes, writable: false);
             var text = await extractor.ExtractAsync(file.Name, stream, ct);
             if (textFrom > 0 && textFrom >= text.Length)
-                return Said(header + $"\nIts text is only {text.Length:N0} characters long; nothing is left from {textFrom:N0}.\n\n" + link);
+                return Said(header + $"\nIts text is only {text.Length:N0} characters long; nothing is left from {textFrom:N0}.\n\n" + await Link());
 
             var (window, remaining) = Window(text, textFrom, AttachmentTextWindow);
             var sb = new StringBuilder();
@@ -550,7 +559,7 @@ public sealed class IssueTools(
                               + $"attachment: {a.Number}, textFrom: {text.Length - remaining} to read on.]");
             }
             sb.AppendLine();
-            sb.Append(link);
+            sb.Append(await Link());
             return Said(sb.ToString());
         }
         catch (InvalidOperationException ex) { return Said(Untrusted.Scrub(ex.Message)); }
@@ -562,6 +571,12 @@ public sealed class IssueTools(
     }
 
     private static CallToolResult Said(string text) => new() { Content = [new TextContentBlock { Text = text }] };
+
+    /// <summary>What a later page of a document says in place of a fresh download link.</summary>
+    public const string LinkGivenWithFirstPart =
+        "The one-use link to the original file was given with the first part of this text; "
+        + "a later part does not mint another. If that link has been used or has expired, call "
+        + "read_issue_attachment without textFrom for a new one.";
 
     /// <summary>
     /// What precedes an attached image. A picture cannot be fenced, and it can carry
