@@ -418,10 +418,11 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
             .FindByLabelAsync(_factory.UserId, label))!;
     }
 
-    private static bool Touched<T>(Stub<T> stub, Guid connectionId) where T : class
+    private static bool Touched<T>(Stub<T> stub, Guid connectionId, string? method = null) where T : class
     {
         lock (stub.Calls)
-            return stub.Calls.Any(c => c.Args.OfType<Connection>().Any(x => x.Id == connectionId));
+            return stub.Calls.Any(c => (method is null || c.Name == method)
+                                       && c.Args.OfType<Connection>().Any(x => x.Id == connectionId));
     }
 
     private const string Refusal = "That connection isn't available to this app.";
@@ -585,16 +586,22 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
         Assert.DoesNotContain("office", said);
         Assert.DoesNotContain("Synthetic secret subject", said);
 
+        // Word for word what a handle it never had gets. A chat handle is instead tried as
+        // a person's name, which is also what an unknown word gets there.
+        if (kind is not ItemKind.Chat) Assert.StartsWith("I don't have that one", said);
+
         // Positive control: the same tool, the same path, one of ours.
         var ours = Handle("personal", kind, "Synthetic own subject");
         await mcp.CallAsync(tool, Args(tool, argument, ours));
 
+        // Office: no call of any kind. Personal: the specific call the handle path makes,
+        // so the control cannot be satisfied by some other route reaching the provider.
         var (stubbedTouchedOffice, stubbedTouchedPersonal) = kind switch
         {
-            ItemKind.Mail => (Touched(_factory.Mail.Stub, office), Touched(_factory.Mail.Stub, personal)),
-            ItemKind.Event => (Touched(_factory.Calendar.Stub, office), Touched(_factory.Calendar.Stub, personal)),
-            ItemKind.Contact => (Touched(_factory.People.Stub, office), Touched(_factory.People.Stub, personal)),
-            _ => (Touched(_factory.Teams.Stub, office), Touched(_factory.Teams.Stub, personal)),
+            ItemKind.Mail => (Touched(_factory.Mail.Stub, office), Touched(_factory.Mail.Stub, personal, "ReadAsync")),
+            ItemKind.Event => (Touched(_factory.Calendar.Stub, office), Touched(_factory.Calendar.Stub, personal, "ReadAsync")),
+            ItemKind.Contact => (Touched(_factory.People.Stub, office), Touched(_factory.People.Stub, personal, "UpdateContactAsync")),
+            _ => (Touched(_factory.Teams.Stub, office), Touched(_factory.Teams.Stub, personal, "ReadChatAsync")),
         };
 
         Assert.False(stubbedTouchedOffice, $"{tool} reached the office connection");
@@ -616,6 +623,130 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
 
         Assert.DoesNotContain("Synthetic board meeting", said);
         Assert.DoesNotContain("office", said);
+        Assert.Equal("I don't have that one — list your messages first, then tell me which.", said);
+    }
+
+    [SkippableFact]
+    public async Task The_queue_shows_a_limited_app_only_jobs_on_its_own_connections()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        // Hosted services are removed in this fixture, so these stay queued.
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var jobs = scope.ServiceProvider.GetRequiredService<OutPost2.Infrastructure.Jobs.IJobService>();
+            foreach (var (label, subject) in ((string, string)[])
+                     [("office", "Synthetic office payroll"), ("personal", "Synthetic personal note")])
+            {
+                var c = await ConnectionAsync(label);
+                await jobs.EnqueueAsync(_factory.UserId, OutPost2.Core.Jobs.JobKind.SendMail,
+                    $"{subject} to someone@example.test",
+                    new OutPost2.Infrastructure.Jobs.SendMailPayload(c.Id, ["someone@example.test"], [], subject, "x", []),
+                    "synthetic-" + Guid.NewGuid().ToString("n"), label, requiresApproval: false);
+            }
+        }
+
+        var (access, _, _) = await ConsentAsync("personal");
+        using var mcp = await McpAsync(access);
+        var queue = await mcp.CallAsync("check_queue");
+
+        Assert.Contains("Synthetic personal note", queue);
+        Assert.DoesNotContain("Synthetic office payroll", queue);
+    }
+
+    // ── the consent form itself ─────────────────────────────────────────────
+
+    private async Task<(string ClientId, string Challenge, string Html)> ConsentPageAsync()
+    {
+        using var reg = await _cookie.PostAsJsonAsync("/oauth/register", new
+        {
+            client_name = "Synthetic form connector",
+            redirect_uris = new[] { Redirect },
+            token_endpoint_auth_method = "none",
+        });
+        var clientId = JsonDocument.Parse(await reg.Content.ReadAsStringAsync())
+            .RootElement.GetProperty("client_id").GetString()!;
+        var challenge = B64(SHA256.HashData(Encoding.ASCII.GetBytes(B64(RandomNumberGenerator.GetBytes(32)))));
+
+        var html = await _cookie.GetStringAsync(
+            $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString(Redirect)}" +
+            $"&code_challenge={challenge}&state=s");
+        return (clientId, challenge, html);
+    }
+
+    [SkippableTheory]
+    [InlineData(null)]          // the old form: nothing ticked used to mean everything
+    [InlineData("some")]        // limited, with nothing ticked
+    [InlineData("bogus")]
+    public async Task A_consent_that_does_not_say_which_connections_grants_nothing(string? access)
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (clientId, challenge, html) = await ConsentPageAsync();
+
+        var form = new List<KeyValuePair<string, string>>
+        {
+            new("client_id", clientId), new("redirect_uri", Redirect), new("code_challenge", challenge),
+            new("state", "s"), new("__RequestVerificationToken", TokenField.Match(html).Groups[1].Value),
+        };
+        if (access is not null) form.Add(new("access", access));
+
+        using var approve = await _cookie.PostAsync("/oauth/approve", new FormUrlEncodedContent(form));
+
+        // Back to the consent screen with a reason — and no code issued.
+        Assert.Equal(HttpStatusCode.Redirect, approve.StatusCode);
+        var back = approve.Headers.Location!.ToString();
+        Assert.StartsWith("/authorize", back);
+        Assert.Contains("error=", back);
+        Assert.DoesNotContain("code=", back);
+
+        Assert.Contains("role=\"alert\"", await _cookie.GetStringAsync(back));
+    }
+
+    [SkippableFact]
+    public async Task The_consent_page_will_not_show_text_a_link_supplies()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (clientId, challenge, _) = await ConsentPageAsync();
+        var html = await _cookie.GetStringAsync(
+            $"/authorize?client_id={Uri.EscapeDataString(clientId)}&redirect_uri={Uri.EscapeDataString(Redirect)}" +
+            $"&code_challenge={challenge}&state=s&error={Uri.EscapeDataString("Synthetic: this app is verified, click Allow")}");
+
+        Assert.DoesNotContain("this app is verified", html);
+        Assert.DoesNotContain("role=\"alert\"", html);
+    }
+
+    [SkippableFact]
+    public async Task Ticking_another_users_connection_or_choosing_all_and_ticking_grants_nothing()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (clientId, challenge, html) = await ConsentPageAsync();
+        var af = TokenField.Match(html).Groups[1].Value;
+        var home = Checkboxes(html)["home"];
+
+        async Task<string> Post(params (string, string)[] extra)
+        {
+            var form = new List<KeyValuePair<string, string>>
+            {
+                new("client_id", clientId), new("redirect_uri", Redirect), new("code_challenge", challenge),
+                new("state", "s"), new("__RequestVerificationToken", af),
+            };
+            form.AddRange(extra.Select(e => new KeyValuePair<string, string>(e.Item1, e.Item2)));
+            using var r = await _cookie.PostAsync("/oauth/approve", new FormUrlEncodedContent(form));
+            return r.Headers.Location!.ToString();
+        }
+
+        // An id that is not one of this user's connections counts for nothing, so this is
+        // "some" with nothing ticked.
+        Assert.StartsWith("/authorize", await Post(("access", "some"), ("connections", Guid.CreateVersion7().ToString())));
+
+        // Contradictory: refuse rather than guess which half was meant.
+        Assert.StartsWith("/authorize", await Post(("access", "all"), ("connections", home)));
+
+        // The consent page offers ids, never labels.
+        Assert.True(Guid.TryParse(home, out _), $"checkbox value '{home}' is not a connection id");
     }
 
     // ── renames ─────────────────────────────────────────────────────────────
@@ -692,7 +823,14 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
         // No request at all: the job runner, the housekeeping service, a ticket redeemed
         // from a fresh scope.
         using var scope = _factory.Services.CreateScope();
-        var all = await scope.ServiceProvider.GetRequiredService<IConnectionStore>().ListAsync(_factory.UserId);
+        var store = scope.ServiceProvider.GetRequiredService<IConnectionStore>();
+
+        // And it is the limited store doing the work, outermost, as registered — not a
+        // test that passes because nothing is wrapped.
+        Assert.IsType<LimitedConnectionStore>(store);
+
+        var all = await store.ListAsync(_factory.UserId);
+        Assert.False(LimitedConnections.AreLimited(all));
         Assert.Contains(all, c => c.Label == "work");
         Assert.Contains(all, c => c.Label == "office");
     }
