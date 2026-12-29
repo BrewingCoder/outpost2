@@ -151,6 +151,9 @@ public sealed class AttachToIssueTests
         /// </summary>
         public int RevealAfterLooks { get; set; }
 
+        /// <summary>YouTrack will not say who the token is.</summary>
+        public bool MeFails { get; set; }
+
         private readonly List<((string Id, string Name, long Size, long Created, string? Comment) A, int Left)> _pendingFiles = [];
         private readonly List<((string Id, string Text, long Created, string Author) C, int Left)> _pendingComments = [];
         private int _uploads, _comments, _ids = 100;
@@ -173,7 +176,9 @@ public sealed class AttachToIssueTests
                     : Json("""{"error":"Forbidden","error_description":"Not allowed"}""", HttpStatusCode.Forbidden);
 
             if (r.Method == HttpMethod.Get && r.Path == "/api/users/me")
-                return Json($$"""{"id":"{{Me}}","login":"tester","$type":"Me"}""");
+                return MeFails
+                    ? Json("""{"error":"Forbidden"}""", HttpStatusCode.Forbidden)
+                    : Json($$"""{"id":"{{Me}}","login":"tester","$type":"Me"}""");
 
             if (r.Method == HttpMethod.Get && r.Path == "/api/issues/OP2-14")
             {
@@ -638,6 +643,98 @@ public sealed class AttachToIssueTests
         Assert.Equal(2, yt.Attachments.Count);
         Assert.All(yt.Attachments, a => Assert.Equal(yt.Comments[0].Id, a.Comment));
         Assert.Contains("on the comment an earlier call added", IssueTools.DescribeAttachments(again, "lab"));
+    }
+
+    // ── which comment may be reused ─────────────────────────────────────────
+
+    private static long JustNow => Ms(DateTimeOffset.UtcNow.AddSeconds(-30));
+
+    [Fact]
+    public async Task A_comment_with_the_same_text_by_someone_else_is_not_reused()
+    {
+        var (svc, http, yt) = Fake();
+        yt.Comments.Add(("4-1", "Screens", JustNow, "1-99"));   // a colleague, same words, a minute ago
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10)], "Screens");
+
+        Assert.Single(http.Posts("/comments"));
+        Assert.False(report.CommentReused);
+        Assert.NotEqual("4-1", report.CommentId);
+        Assert.DoesNotContain(yt.Attachments, a => a.Comment == "4-1");
+    }
+
+    [Fact]
+    public async Task Our_own_comment_carrying_some_other_file_is_not_reused()
+    {
+        // An earlier call that finished: "Screens" with a different screenshot on it. New
+        // files never go on a comment like that.
+        var (svc, http, yt) = Fake();
+        yt.Comments.Add(("4-1", "Screens", JustNow, FakeYouTrack.Me));
+        yt.Attachments.Add(("12-1", "yesterday.png", 77, JustNow, "4-1"));
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10)], "Screens");
+
+        Assert.Single(http.Posts("/comments"));
+        Assert.False(report.CommentReused);
+        Assert.Equal(["yesterday.png"], yt.Attachments.Where(a => a.Comment == "4-1").Select(a => a.Name));
+    }
+
+    [Fact]
+    public async Task Our_own_empty_comment_from_before_the_files_were_staged_is_not_reused()
+    {
+        var (svc, http, yt) = Fake();
+        yt.Comments.Add(("4-1", "Screens", Ms(DateTimeOffset.UtcNow.AddDays(-1)), FakeYouTrack.Me));
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10)], "Screens");
+
+        Assert.Single(http.Posts("/comments"));
+        Assert.False(report.CommentReused);
+    }
+
+    [Fact]
+    public async Task Our_own_empty_comment_made_since_staging_is_reused()
+    {
+        // The plain case: the comment went up, the answer was lost before any file did.
+        var (svc, http, yt) = Fake();
+        yt.Comments.Add(("4-1", "Screens", JustNow, FakeYouTrack.Me));
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10)], "Screens");
+
+        Assert.Empty(http.Posts("/comments"));
+        Assert.True(report.CommentReused);
+        Assert.Equal("4-1", report.CommentId);
+        Assert.Equal("4-1", yt.Attachments.Single().Comment);
+    }
+
+    [Fact]
+    public async Task When_YouTrack_will_not_say_who_we_are_no_comment_is_reused()
+    {
+        var (svc, http, yt) = Fake();
+        yt.MeFails = true;
+        yt.Comments.Add(("4-1", "Screens", JustNow, FakeYouTrack.Me));
+
+        var report = await svc.AttachAsync(Conn(), "OP2-14", [File("a.png", 10)], "Screens");
+
+        Assert.Single(http.Posts("/comments"));
+        Assert.False(report.CommentReused);
+        Assert.Equal(AttachmentOutcome.Attached, report.Files.Single().Outcome);
+    }
+
+    [Fact]
+    public async Task Repeating_a_call_that_fully_succeeded_puts_nothing_new_anywhere()
+    {
+        // The only files on the comment are this call's own, so it is the same call again:
+        // everything is already there, and neither a second comment nor a second copy is made.
+        var (svc, http, yt) = Fake();
+        var files = new[] { File("a.png", 10), File("b.png", 20) };
+        await svc.AttachAsync(Conn(), "OP2-14", files, "Screens");
+
+        var again = await svc.AttachAsync(Conn(), "OP2-14", files, "Screens");
+
+        Assert.Single(yt.Comments);
+        Assert.Equal(2, yt.Attachments.Count);
+        Assert.True(again.CommentReused);
+        Assert.All(again.Files, f => Assert.Equal(AttachmentOutcome.AlreadyThere, f.Outcome));
     }
 
     [Theory]

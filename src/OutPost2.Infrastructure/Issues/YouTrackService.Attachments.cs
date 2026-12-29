@@ -103,7 +103,7 @@ public sealed partial class YouTrackService
         // ── the issue, and the comments a repeated call may already have made ──
         var lookup = await SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Get,
-                $"api/issues/{key}?fields=id,idReadable,comments(id,text,created,deleted)"),
+                $"api/issues/{key}?fields=id,idReadable,{CommentFields}"),
             LookupTimeout, ct);
 
         if (lookup.Response is not { } issueResp)
@@ -147,14 +147,20 @@ public sealed partial class YouTrackService
         var reused = false;
         if (comment is not null)
         {
-            var found = FindComment(issue.Comments, comment, notBefore);
+            // Who this token is, so that only a comment this connection wrote can be reused.
+            // Unknown means nothing is reused: a second comment is a nuisance, files put on
+            // somebody else's comment are a mistake in their name.
+            var me = await MeAsync(http, ct);
+            var mine = new OwnComment(comment, notBefore, me, files);
+
+            var found = FindComment(issue.Comments, mine);
             if (found is not null)
             {
                 (commentId, reused) = (found, true);
             }
             else
             {
-                var made = await CreateCommentAsync(http, key, comment, notBefore, ct);
+                var made = await CreateCommentAsync(http, key, mine, ct);
                 if (made.Refusal is { } why) return Refuse(why, limit);
                 commentId = made.Id;
             }
@@ -418,19 +424,60 @@ public sealed partial class YouTrackService
     private static readonly System.Text.RegularExpressions.Regex DedupSuffix =
         new(@"^(?: \([0-9]{1,6}\)|_[0-9]{1,6})$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
+    /// <summary>What makes an existing comment the one an earlier call made for these files.</summary>
+    private sealed record OwnComment(
+        string Text, DateTimeOffset NotBefore, string? Me, IReadOnlyList<AttachmentToSend> Files);
+
+    /// <summary>The comment fields <see cref="FindComment"/> needs.</summary>
+    private const string CommentFields =
+        "comments(id,text,created,deleted,author(id),attachments(id,name,size,removed))";
+
     /// <summary>
-    /// A comment with this exact text made since the files were staged: the one an earlier
-    /// call made, whose answer was lost. Reusing it is what stops a repeated call leaving two
-    /// copies of the same comment, one of them empty.
+    /// The comment an earlier call made for these files and whose answer was lost, if there
+    /// is one. Reusing it is what stops a repeated call leaving two copies of the same
+    /// comment, one of them empty. Everything has to hold:
+    /// <list type="bullet">
+    /// <item>the same text;</item>
+    /// <item>written by this token's own user — never somebody else's comment that happens
+    /// to say the same thing;</item>
+    /// <item>dated since the files were staged (less <see cref="ClockSlack"/>), so not an
+    /// older comment;</item>
+    /// <item>carrying nothing except files from this call. Empty is the plain case (the
+    /// comment went up and no file followed). A comment that already holds some of THESE
+    /// files is the earlier attempt part-way through: reusing it is what lets those be
+    /// recognised as already there rather than attached a second time on a new comment. A
+    /// comment holding any other file is somebody's finished comment, and nothing new is
+    /// put on it.</item>
+    /// </list>
     /// </summary>
-    private static string? FindComment(IEnumerable<YtAttachComment>? comments, string text, DateTimeOffset notBefore)
+    private static string? FindComment(IEnumerable<YtAttachComment>? comments, OwnComment want)
     {
-        var want = Normal(text);
+        if (want.Me is null) return null;
+
+        var text = Normal(want.Text);
         return (comments ?? [])
-            .Where(x => x.Id is not null && x.Deleted != true && Normal(x.Text) == want
-                        && (Moment(x.Created) is not { } at || at >= notBefore))
+            .Where(x => x.Id is not null && x.Deleted != true && Normal(x.Text) == text
+                        && x.Author?.Id == want.Me
+                        && Moment(x.Created) is { } at && at >= want.NotBefore
+                        && (x.Attachments ?? []).Where(a => a.Removed != true).All(a =>
+                            want.Files.Any(f => a.Size == f.SizeBytes && SameName(a.Name, f.FileName))))
             .Select(x => x.Id)
             .LastOrDefault();
+    }
+
+    /// <summary>The token's own user id, or null when YouTrack will not say.</summary>
+    private static async Task<string?> MeAsync(HttpClient http, CancellationToken ct)
+    {
+        var sent = await SendAsync(http,
+            () => new HttpRequestMessage(HttpMethod.Get, "api/users/me?fields=id,login"),
+            LookupTimeout, ct);
+
+        if (sent.Response is not { } resp) return null;
+        using (resp)
+        {
+            if (!resp.IsSuccessStatusCode) return null;
+            return (await ReadJsonAsync<YtCommentRef>(resp, ct))?.Id is { Length: > 0 } id ? id : null;
+        }
     }
 
     private static string Normal(string? s) => (s ?? "").Replace("\r\n", "\n").Trim();
@@ -438,8 +485,9 @@ public sealed partial class YouTrackService
     private sealed record CommentResult(string? Id, string? Refusal);
 
     private async Task<CommentResult> CreateCommentAsync(
-        HttpClient http, string key, string text, DateTimeOffset notBefore, CancellationToken ct)
+        HttpClient http, string key, OwnComment mine, CancellationToken ct)
     {
+        var text = mine.Text;
         // One try, as for a file: a second POST after a lost answer is a second comment.
         var sent = await SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Post, $"api/issues/{key}/comments?fields=id")
@@ -478,7 +526,7 @@ public sealed partial class YouTrackService
         {
             var again = await SendAsync(http,
                 () => new HttpRequestMessage(HttpMethod.Get,
-                    $"api/issues/{key}?fields=comments(id,text,created,deleted)"),
+                    $"api/issues/{key}?fields={CommentFields}"),
                 LookupTimeout, t);
 
             YtAttachIssue? reread = null;
@@ -486,7 +534,7 @@ public sealed partial class YouTrackService
                 using (r2)
                     if (r2.IsSuccessStatusCode) reread = await ReadJsonAsync<YtAttachIssue>(r2, t);
 
-            return (reread is not null, reread is null ? null : FindComment(reread.Comments, text, notBefore));
+            return (reread is not null, reread is null ? null : FindComment(reread.Comments, mine));
         }, ct);
 
         if (there is not null) return new CommentResult(there, null);
@@ -601,7 +649,9 @@ public sealed partial class YouTrackService
         [property: JsonPropertyName("id")] string? Id,
         [property: JsonPropertyName("text")] string? Text,
         [property: JsonPropertyName("created")] long? Created,
-        [property: JsonPropertyName("deleted")] bool? Deleted);
+        [property: JsonPropertyName("deleted")] bool? Deleted,
+        [property: JsonPropertyName("author")] YtCommentRef? Author = null,
+        [property: JsonPropertyName("attachments")] List<YtUploadedAttachment>? Attachments = null);
 
     private sealed record YtUploadedAttachment(
         [property: JsonPropertyName("id")] string? Id,
