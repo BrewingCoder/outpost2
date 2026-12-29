@@ -3,6 +3,7 @@ using System.Text;
 using ModelContextProtocol.Server;
 using OutPost2.Core.Connections;
 using OutPost2.Infrastructure.Connections;
+using OutPost2.Infrastructure.Files;
 using OutPost2.Infrastructure.Issues;
 using OutPost2.Web.Connections;
 
@@ -16,7 +17,8 @@ namespace OutPost2.Web.Mcp;
 public sealed class IssueTools(
     IHttpContextAccessor http,
     IConnectionStore connections,
-    IYouTrackService youtrack)
+    IYouTrackService youtrack,
+    IStagingService staging)
 {
     private Guid UserId => http.HttpContext?.User.UserId()
         ?? throw new InvalidOperationException("No authenticated user on this MCP request.");
@@ -342,6 +344,137 @@ public sealed class IssueTools(
 
         await youtrack.CommentAsync(c, issueKey, text, ct);
         return $"Commented on {issueKey}.";
+    }
+
+    [McpServerTool(Name = "attach_to_issue", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = true)]
+    [Description("Attach staged files to a YouTrack issue: on the issue itself, or on a new comment that carries them when comment is given. Stage each file first with stage_file and pass the names it gave. Each file is reported separately with the name YouTrack stored it under, its size and where it is — use that stored name to show an image in a comment, as ![](name). Only a file reported as attached is on the issue. Calling again after a timeout is safe: a file already there from the earlier call is recognised and not sent twice.")]
+    public async Task<string> AttachToIssue(
+        [Description("Issue key, e.g. OP2-14.")] string issueKey,
+        [Description("Names of staged files to attach, comma separated, as stage_file or list_files gave them, e.g. 'login screen, error dialog'.")] string files,
+        [Description("Text for a new comment that carries the files. Leave it out to attach them to the issue itself.")] string? comment = null,
+        [Description("Connection name, e.g. 'lab'. Required unless a default tracker has been set.")] string? connection = null,
+        CancellationToken ct = default)
+    {
+        var (c, msg) = await ResolveAsync(connection, Capabilities.IssuesWrite, true, ct);
+        if (c is null) return msg!;
+
+        if (string.IsNullOrWhiteSpace(issueKey)) return "Which issue? Give its key, e.g. OP2-14.";
+
+        var names = (files ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (names.Count == 0)
+            return "Name at least one staged file to attach. list_files shows what is staged; stage_file puts a new one there.";
+
+        // Every name resolved before anything is sent, as for mail: an issue that ends up
+        // with two of three screenshots is worse than a refusal, because the comment around
+        // them reads as if all three are there.
+        var found = new List<(string Asked, Core.Files.StagedFile File)>();
+        var missing = new List<string>();
+        foreach (var name in names)
+        {
+            var f = await staging.FindByNameAsync(UserId, name, ct);
+            if (f is null) missing.Add(name); else found.Add((name, f));
+        }
+
+        if (missing.Count > 0)
+        {
+            var available = await staging.ListAsync(UserId, ct);
+            return $"I couldn't find {string.Join(" or ", missing.Select(m => $"\"{Untrusted.Scrub(m)}\""))} among the staged files, "
+                   + "so nothing was attached. "
+                   + (available.Count == 0
+                       ? "There are no files staged; stage_file puts one there."
+                       : $"Staged: {string.Join(", ", available.Select(f => Untrusted.Scrub(f.Name)))}.");
+        }
+
+        // Matching is loose on purpose (a spoken name rarely matches exactly), which means
+        // two names can land on the same file. Attaching it once would quietly drop the file
+        // the second name was meant to be.
+        var clash = found.GroupBy(x => x.File.Id).FirstOrDefault(g => g.Count() > 1);
+        if (clash is not null)
+            return $"{string.Join(" and ", clash.Select(x => $"\"{Untrusted.Scrub(x.Asked)}\""))} all match the staged file "
+                   + $"{Untrusted.Scrub(clash.First().File.Name)}, so nothing was attached. Use each file's name exactly as list_files shows it.";
+
+        // Not consumed, the same as mail: the staged copy stays until it expires, so the same
+        // screenshot can go on a second ticket or into an email without staging it again.
+        var send = found.Select(x => new AttachmentToSend(
+            x.File.FileName, x.File.ContentType, x.File.SizeBytes, x.File.UploadedAt,
+            token => staging.OpenAsync(x.File, token))).ToList();
+
+        try
+        {
+            var report = await youtrack.AttachAsync(
+                c, issueKey.Trim(), send, string.IsNullOrWhiteSpace(comment) ? null : comment, ct);
+            return DescribeAttachments(report, c.Label);
+        }
+        catch (InvalidOperationException ex) { return Untrusted.Scrub(ex.Message) + " Nothing was attached."; }
+        catch (HttpRequestException) { return $"YouTrack on {c.Label} could not be reached. Nothing was attached."; }
+    }
+
+    /// <summary>
+    /// What happened to each file, in words that cannot be mistaken for success when it was
+    /// not one. Static so the wording can be tested without a tracker.
+    /// <para>
+    /// Everything YouTrack wrote — stored names, ids, its error text — is scrubbed: a stored
+    /// name is a filename somebody else may have chosen.
+    /// </para>
+    /// </summary>
+    public static string DescribeAttachments(AttachmentReport r, string label)
+    {
+        var key = Untrusted.Scrub(r.IssueKey);
+        if (r.Refusal is not null) return Untrusted.Scrub(r.Refusal);
+
+        var attached = r.Files.Count(f => f.Outcome == AttachmentOutcome.Attached);
+        var already = r.Files.Count(f => f.Outcome == AttachmentOutcome.AlreadyThere);
+        var failed = r.Files.Count - attached - already;
+        var where = r.CommentId is null
+            ? ""
+            : r.CommentReused ? ", on the comment an earlier call added" : ", on a new comment";
+
+        var sb = new StringBuilder();
+        if (failed == 0 && already == 0)
+            sb.AppendLine($"Attached {Files(attached)} to {key} on {label}{where}:");
+        else if (failed == 0)
+            sb.AppendLine($"All {Files(r.Files.Count)} are on {key} on {label}{where} — {attached} attached now, "
+                          + $"{already} already there:");
+        else
+            sb.AppendLine($"NOT everything was attached to {key} on {label}{where}. "
+                          + $"{attached} attached, {already} already there, {failed} not attached:");
+
+        foreach (var f in r.Files)
+        {
+            var asked = $"\"{Untrusted.Scrub(f.FileName)}\" ({Size(f.SizeBytes)})";
+            var why = f.Reason is null ? "" : $" — {Untrusted.Scrub(f.Reason)}";
+            sb.AppendLine(f.Outcome switch
+            {
+                AttachmentOutcome.Attached or AttachmentOutcome.AlreadyThere when f.Stored is { } s =>
+                    $"- {asked}: {(f.Outcome == AttachmentOutcome.Attached ? "attached" : "already there")} as "
+                    + $"\"{Untrusted.Scrub(s.Name)}\", {Size(s.SizeBytes)}, attachment {Untrusted.Scrub(s.Id)}"
+                    + (s.Name.Equals(f.FileName, StringComparison.Ordinal) ? "" : " (YouTrack stored it under that name)")
+                    + (f.Outcome == AttachmentOutcome.AlreadyThere ? ", not sent again" : why)
+                    + (r.Link is null ? "" : $". {Untrusted.Scrub(r.Link)}"),
+                AttachmentOutcome.Unknown => $"- {asked}: MAY OR MAY NOT be attached{why}",
+                AttachmentOutcome.NotSent => $"- {asked}: not attached, not sent{why}",
+                _ => $"- {asked}: NOT attached{why}",
+            });
+        }
+
+        if (attached + already > 0)
+            sb.AppendLine("To show an image in a comment, write ![](name) with the stored name above.");
+        else if (r.CommentId is not null)
+            // Said, not left to be discovered: the comment went up first, so it is there
+            // even though nothing it was meant to carry is.
+            sb.AppendLine("The comment is on the issue without any of the files"
+                          + (r.Link is null ? "." : $": {Untrusted.Scrub(r.Link)}"));
+
+        return sb.ToString().TrimEnd();
+
+        static string Files(int n) => $"{n} file{(n == 1 ? "" : "s")}";
+        static string Size(long b) => b switch
+        {
+            < 1024 => $"{b} B",
+            < 1024 * 1024 => $"{b / 1024.0:0.#} KB",
+            _ => $"{b / (1024.0 * 1024):0.#} MB",
+        };
     }
 
     [McpServerTool(Name = "update_issue", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = true)]
