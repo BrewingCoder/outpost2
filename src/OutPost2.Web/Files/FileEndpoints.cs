@@ -12,6 +12,12 @@ namespace OutPost2.Web.Files;
 
 public static class FileEndpoints
 {
+    /// <summary>
+    /// The optional digest header on <c>PUT /files/stage/{token}</c>: the body's SHA-256 as
+    /// lower-case hex. The desktop extension (OP2-308) sends it under exactly this name.
+    /// </summary>
+    public const string ContentSha256Header = "X-Content-SHA256";
+
     public static void MapFileEndpoints(this WebApplication app)
     {
         // Redeeming an upload ticket, deliberately OUTSIDE the authorised group (OP2-252).
@@ -37,12 +43,35 @@ public static class FileEndpoints
                         "That upload link is not valid any more. Ask for a new one.",
                         statusCode: StatusCodes.Status403Forbidden);
 
+                // An optional digest of the body (OP2-308), so the sender can know the server
+                // holds exactly the file it meant rather than taking the PUT on trust. Looked
+                // at only after the ticket is claimed, like everything else the caller sends:
+                // one order for every request, and an unknown token still gets the same 403
+                // whatever headers came with it. A malformed one therefore spends the ticket,
+                // which costs a stage_file call and is said in the reply.
+                byte[]? expectedSha256 = null;
+                if (ctx.Request.Headers.TryGetValue(ContentSha256Header, out var claimedSha256))
+                {
+                    expectedSha256 = Sha256CheckedStream.Parse(claimedSha256.ToString());
+                    if (expectedSha256 is null)
+                        return Results.Problem(
+                            $"{ContentSha256Header} must be the file's SHA-256 as 64 hex digits. Nothing was "
+                            + "stored. The link is spent — ask for a new one.",
+                            statusCode: StatusCodes.Status400BadRequest);
+                }
+
                 try
                 {
                     // Capped while reading, not from Content-Length, which the sender
                     // writes. A truncating stream means a liar gets a 413 rather than a
                     // quota's worth of someone else's disk.
                     await using var capped = new CappedStream(ctx.Request.Body, ticket.MaxBytes);
+
+                    // Checked at the end of the body, before the staging service stores
+                    // anything, so a mismatch leaves nothing behind.
+                    await using var hashed = expectedSha256 is null
+                        ? null
+                        : new Sha256CheckedStream(capped, expectedSha256);
 
                     // The filename agreed at mint wins, then a header, then the handle
                     // (OP2-277). The staging service adds an extension from the bytes if
@@ -57,7 +86,7 @@ public static class FileEndpoints
                         string.IsNullOrWhiteSpace(ctx.Request.ContentType)
                             ? "application/octet-stream"
                             : ctx.Request.ContentType,
-                        capped, ctx.RequestAborted);
+                        (Stream?)hashed ?? capped, ctx.RequestAborted);
 
                     await tickets.RecordAsync(ticket.TokenHash, staged.Id, ctx.RequestAborted);
 
@@ -76,6 +105,9 @@ public static class FileEndpoints
                         fileName = staged.FileName,
                         contentType = staged.ContentType,
                         bytes = staged.SizeBytes,
+                        // What the server holds, hashed by the server, so a sender that did
+                        // not send X-Content-SHA256 can still compare afterwards (OP2-308).
+                        sha256 = staged.Sha256?.ToLowerInvariant(),
                         expiresAt = staged.ExpiresAt,
                         warning = FileTypes.HasExtension(staged.FileName)
                             ? null
@@ -90,6 +122,13 @@ public static class FileEndpoints
                         $"That is larger than the {ticket.MaxBytes} bytes this link was for. "
                         + "Ask for a new one with the right size.",
                         statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+                catch (ContentHashMismatchException)
+                {
+                    return Results.Problem(
+                        $"The file that arrived does not match the SHA-256 in {ContentSha256Header}, so it "
+                        + "was not kept. The link is spent — ask for a new one and send the file again.",
+                        statusCode: StatusCodes.Status400BadRequest);
                 }
                 catch (InvalidOperationException ex)
                 {

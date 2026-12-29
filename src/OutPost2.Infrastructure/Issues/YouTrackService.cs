@@ -109,9 +109,17 @@ public interface IYouTrackService
     /// </summary>
     Task<IssueAttachmentFile?> OpenIssueAttachmentAsync(
         Connection c, string issueKey, string attachmentId, long maxBytes, CancellationToken ct = default);
+
+    /// <summary>
+    /// Puts files on an issue, or on a new comment carrying them when <paramref name="comment"/>
+    /// is given (OP2-307). Reports each file separately and never throws for a refusal.
+    /// </summary>
+    Task<AttachmentReport> AttachAsync(
+        Connection c, string issueKey, IReadOnlyList<AttachmentToSend> files, string? comment,
+        CancellationToken ct = default);
 }
 
-public sealed class YouTrackService(
+public sealed partial class YouTrackService(
     IHttpClientFactory httpFactory,
     IConnectionStore connections,
     ILogger<YouTrackService> log) : IYouTrackService

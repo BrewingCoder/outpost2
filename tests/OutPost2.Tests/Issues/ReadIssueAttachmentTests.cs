@@ -245,7 +245,7 @@ public sealed class ReadIssueAttachmentTests
             };
 
             return new IssueTools(http, store, yt, downloads,
-                new AttachmentExtractor(NullLogger<AttachmentExtractor>.Instance), new PublicUrls("https://op2.example"));
+                new AttachmentExtractor(NullLogger<AttachmentExtractor>.Instance), new PublicUrls("https://op2.example"), Stub<IStagingService>.Create(new()).Item1);
         }
     }
 
@@ -426,7 +426,7 @@ public sealed class ReadIssueAttachmentTests
             },
         };
         var off = new IssueTools(http, store, yt, downloads,
-            new AttachmentExtractor(NullLogger<AttachmentExtractor>.Instance), new PublicUrls("https://op2.example"));
+            new AttachmentExtractor(NullLogger<AttachmentExtractor>.Instance), new PublicUrls("https://op2.example"), Stub<IStagingService>.Create(new()).Item1);
 
         var r = await off.ReadIssueAttachment("OP2-900", "1");
 

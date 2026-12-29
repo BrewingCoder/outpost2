@@ -26,9 +26,9 @@ public sealed class FileAndJobTools(
         ?? throw new InvalidOperationException("No authenticated user on this MCP request.");
 
     [McpServerTool(Name = "stage_file", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = true)]
-    [Description("Get a one-use link for putting a file into the user's staging area, so it can be attached to mail. Use this when YOU have a file — one you generated, or one on the machine you are running on. Returns a URL to PUT the bytes to, and the name to pass to send_mail_with_attachments. This server cannot read your filesystem, so you must send the bytes yourself. Give fileName WITH its extension: it is the attachment's filename as recipients see it.")]
+    [Description("Get a one-use link for putting a file into the user's staging area, so it can be attached to mail or to a YouTrack issue. Use this when YOU have a file — one you generated, or one on the machine you are running on. Returns a URL to PUT the bytes to, and the name to pass to send_mail_with_attachments or attach_to_issue. This server cannot read your filesystem, so you must send the bytes yourself. Give fileName WITH its extension: it is the attachment's filename as recipients, or readers of the issue, see it.")]
     public async Task<string> StageFile(
-        [Description("The handle to attach it by, e.g. 'quarterly report'. This is what you will pass to send_mail_with_attachments. Also used as the filename when fileName is not given.")] string name,
+        [Description("The handle to attach it by, e.g. 'quarterly report'. This is what you will pass to send_mail_with_attachments or attach_to_issue. Also used as the filename when fileName is not given.")] string name,
         [Description("How big the file is, in bytes. The link will refuse anything larger.")] long sizeBytes,
         [Description("The attachment's filename as recipients will see it, including its extension, e.g. 'Q3 report.pdf'. Defaults to name. Without an extension recipients may not be able to open the file.")] string? fileName = null,
         CancellationToken ct = default)
@@ -70,6 +70,8 @@ public sealed class FileAndJobTools(
                  + $"The link is good for one upload of up to {sizeBytes} bytes and expires in "
                  + $"{(int)UploadTicket.Lifetime.TotalMinutes} minutes. For example:\n"
                  + $"  curl -X PUT --data-binary @yourfile {urls.Base}/files/stage/{token}\n"
+                 + $"Optionally send {Files.FileEndpoints.ContentSha256Header} with the file's SHA-256 as hex, "
+                 + "and anything that arrives different is refused rather than kept.\n"
                  + "If the PUT does not return 200, do not say the file was attached.";
         }
         catch (InvalidOperationException ex)
