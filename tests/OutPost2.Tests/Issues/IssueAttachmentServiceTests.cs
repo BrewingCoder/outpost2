@@ -151,7 +151,7 @@ public sealed class IssueAttachmentServiceTests
         var after = await Service(_ => Json(Listing(deletedIsRemoved: true))).Svc.ListIssueAttachmentsAsync(Conn, "OP2-900");
 
         Assert.Equal(before!.Select(a => (a.Id, a.Number)), after!.Select(a => (a.Id, a.Number)));
-        Assert.Equal(5, after.Single(a => a.Name == "on-second-comment.png").Number);
+        Assert.Equal(5, after!.Single(a => a.Name == "on-second-comment.png").Number);
     }
 
     [Fact]
