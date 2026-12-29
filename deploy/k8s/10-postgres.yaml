@@ -1,0 +1,81 @@
+# Postgres for OutPost2. Mirrors the dev compose service: same image, same database
+# and role name, so connection strings and the psql muscle memory carry over.
+#
+# Storage is the cluster's NFS storage class, RWO (__STORAGE_CLASS__, filled in by
+# apply.sh from .env), which is what the other databases on the cluster use. hostpath
+# would pin the pod to one node and lose the volume if that node is rebuilt.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: outpost2
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: outpost2
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - name: POSTGRES_USER
+              value: outpost2
+            - name: POSTGRES_DB
+              value: outpost2
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: outpost2-postgres
+                  key: password
+            # The data directory must be a SUBDIRECTORY of the mount on NFS: initdb
+            # refuses to run in a directory it does not own, and the NFS root arrives
+            # owned by the export rather than by postgres.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "outpost2", "-d", "outpost2"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "outpost2", "-d", "outpost2"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: __STORAGE_CLASS__
+        resources:
+          requests:
+            storage: 10Gi

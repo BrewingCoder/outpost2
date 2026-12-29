@@ -5,7 +5,7 @@ name: outpost2
 #
 #   postgres   5435 -> 5432  (5433 taken by dotrack-pg-dev)
 #   garage     3900 (s3 api) / 3903 (admin)
-#   vault-dev  8200
+#   vault      8200 (loopback only; the app uses the compose network)
 #   web        5080 -> 8080   (also reached publicly via the cloudflared tunnel)
 #
 # The tunnel reaches the app at http://web:8080 on the compose network, so the
@@ -63,45 +63,51 @@ services:
     entrypoint: ["/bin/sh", "/init.sh"]
     restart: "no"
 
-  # Local throwaway Vault. Dev mode only - in-memory, auto-unsealed, root token known.
-  # Production uses the cluster Vault (namespace `vault`) via the op2-transit/ mount.
-  # Address, auth and mount path are all config-driven so no code changes between them.
-  vault-dev:
+  # Vault, holding the KEK that wraps every stored credential's data key.
+  #
+  # This was `server -dev` until 2026-11-12, when the host rebooted and took the whole
+  # thing with it: dev mode keeps the master key in memory, so Vault came back with no
+  # op2-transit mount and a KEK that no longer existed, and all seven stored connections
+  # became permanently undecryptable. Persistent file storage is the fix, and the
+  # provisioning that used to live in a `restart: "no"` sidecar now runs inside the
+  # container on every boot - a sidecar that only runs on `compose up` is exactly what
+  # a host reboot skips.
+  #
+  # 8200 is bound to loopback only. The web container reaches Vault over the compose
+  # network and does not need it at all; it is published so the Live*Probe tests, which
+  # dial http://localhost:8200, keep working. The old `server -dev` published it on
+  # 0.0.0.0, which put a known-root-token Vault on every interface of the host.
+  vault:
     image: hashicorp/vault:2.0.4
     container_name: op2-vault
     restart: unless-stopped
-    cap_add:
-      - IPC_LOCK
     environment:
-      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_TOKEN:-op2-dev-root}
-      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+      # Known in advance so the web app's config does not change between boots; the
+      # entrypoint mints it as a periodic token scoped to this one key, not as root.
+      OP2_VAULT_TOKEN: ${VAULT_TOKEN:-op2-dev-root}
+      OP2_VAULT_MOUNT: "op2-transit"
+      OP2_VAULT_KEY: "op2-kek"
+    volumes:
+      - vaultdata:/vault/file
+      - ./docker/vault/vault.hcl:/vault/config/vault.hcl:ro
+      - ./docker/vault/entrypoint.sh:/usr/local/bin/op2-vault-boot.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/op2-vault-boot.sh"]
     ports:
-      - "8200:8200"
-    command: server -dev
+      - "127.0.0.1:8200:8200"
     healthcheck:
-      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
-      interval: 5s
+      # An actual encrypt, which is exactly what the app does to every stored credential.
+      # It proves all four things at once: Vault is up, it is unsealed, the mount is
+      # there, and the app token can use the key. `vault status` was true throughout the
+      # 2026-11-12 outage, so it can never be the check. Reading the key is no good
+      # either - the app token holds encrypt/decrypt/rewrap and no `read` on keys/, so a
+      # read probes a permission production never uses and answers 403 on a healthy Vault.
+      test:
+        - "CMD-SHELL"
+        - "VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN=$${OP2_VAULT_TOKEN} vault write -field=ciphertext $${OP2_VAULT_MOUNT}/encrypt/$${OP2_VAULT_KEY} plaintext=aGVhbHRoY2hlY2s= >/dev/null"
+      interval: 10s
       timeout: 5s
-      retries: 20
-
-  # Enables the transit engine and creates the OP2 key, mirroring what the cluster
-  # will provision in the cluster as `op2-transit/`.
-  vault-init:
-    image: hashicorp/vault:2.0.4
-    container_name: op2-vault-init
-    depends_on:
-      vault-dev:
-        condition: service_healthy
-    environment:
-      VAULT_ADDR: http://vault-dev:8200
-      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-op2-dev-root}
-    entrypoint: >
-      /bin/sh -c "
-      vault secrets enable -path=op2-transit transit || true &&
-      vault write -f op2-transit/keys/op2-kek || true &&
-      echo 'vault ready: op2-transit/keys/op2-kek'
-      "
-    restart: "no"
+      retries: 30
+      start_period: 30s
 
   web:
     build:
@@ -114,7 +120,7 @@ services:
         condition: service_healthy
       garage:
         condition: service_started
-      vault-dev:
+      vault:
         condition: service_healthy
     environment:
       ASPNETCORE_HTTP_PORTS: "8080"
@@ -127,9 +133,9 @@ services:
       OutPost2__MigrateOnBoot: "true"
       OutPost2__PublicBaseUrl: "https://outpost.brewingcoder.com"
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-outpost2};Username=${POSTGRES_USER:-outpost2};Password=${POSTGRES_PASSWORD:-outpost2-dev}"
-      OutPost2__Vault__Address: "http://vault-dev:8200"
+      OutPost2__Vault__Address: "http://vault:8200"
       OutPost2__Vault__AuthMethod: "Token"
-      OutPost2__Vault__Token: ${VAULT_DEV_TOKEN:-op2-dev-root}
+      OutPost2__Vault__Token: ${VAULT_TOKEN:-op2-dev-root}
       OutPost2__Vault__TransitMount: "op2-transit"
       OutPost2__Vault__KeyName: "op2-kek"
       OutPost2__Storage__ServiceUrl: "http://garage:3900"
@@ -178,5 +184,6 @@ services:
 
 volumes:
   pgdata:
+  vaultdata:
   garagemeta:
   garagedata:

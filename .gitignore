@@ -16,6 +16,11 @@ artifacts/
 
 # Secrets and local config
 .env
+
+# Per-deployment compose overlay. This repo is public; the lab Vault address,
+# AppRole credentials and CA path for a given host belong here, not in the
+# committed compose file.
+docker-compose.override.yml
 .mcp.json
 CLAUDE.local.md
 appsettings.*.Local.json

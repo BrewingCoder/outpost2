@@ -1,0 +1,55 @@
+# Two names, one service.
+#
+#   __LAN_HOST__     - LAN only. Where this gets tested before the public hostname
+#                      is moved.
+#   __PUBLIC_HOST__  - served by the cluster's own cloudflared.
+#
+# Both are filled in by apply.sh from .env, so no lab address is committed.
+#
+# Applying the external rule does NOT move the public hostname by itself: until the
+# tunnel route is repointed in Cloudflare, the public hostname still resolves to
+# the workstation's compose stack. That switch is deliberate and manual.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: outpost2-internal
+  namespace: outpost2
+  annotations:
+    # MCP responses stream, and a mailbox sync is not a sub-minute request.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: __LAN_HOST__
+      http:
+        paths:
+          - backend:
+              service:
+                name: outpost2-web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: outpost2-external
+  namespace: outpost2
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: __PUBLIC_HOST__
+      http:
+        paths:
+          - backend:
+              service:
+                name: outpost2-web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
