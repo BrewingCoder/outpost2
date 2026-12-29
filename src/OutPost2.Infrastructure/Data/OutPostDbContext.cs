@@ -198,6 +198,17 @@ public sealed class OutPostDbContext(DbContextOptions<OutPostDbContext> options)
             // Graph ids are long and opaque, so no length is assumed for them.
             e.HasIndex(t => new { t.UserId, t.UsedAt });
             e.HasIndex(t => t.ExpiresAt);
+
+            // A ticket opens a mail attachment OR an issue attachment (OP2-307), and which
+            // one decides the capability re-checked on use. Both set, or neither, would leave
+            // that to whichever branch the endpoint happens to test first — so it cannot be
+            // stored. Every ticket minted before IssueKey existed has a MessageId and no
+            // IssueKey, so they all pass and all still read as mail.
+            e.Property(t => t.IssueKey).HasMaxLength(100);
+            e.Ignore(t => t.Source);
+            e.ToTable(t => t.HasCheckConstraint(
+                "CK_download_tickets_one_source",
+                "(\"MessageId\" IS NULL) <> (\"IssueKey\" IS NULL)"));
         });
 
         modelBuilder.Entity<OAuthToken>(e =>

@@ -149,7 +149,15 @@ public sealed class HostileToolSurfaceTests(ITestOutputHelper? output)
     private static async Task<string?> AwaitObject(Task t)
     {
         await t;
-        return t.GetType().GetProperty("Result")?.GetValue(t)?.ToString();
+        var result = t.GetType().GetProperty("Result")?.GetValue(t);
+
+        // A tool that answers with content blocks (an image, say) is judged on its text
+        // blocks — every one of them, since each reaches the model as tool output.
+        if (result is ModelContextProtocol.Protocol.CallToolResult blocks)
+            return string.Join('\n', blocks.Content
+                .OfType<ModelContextProtocol.Protocol.TextContentBlock>().Select(b => b.Text));
+
+        return result?.ToString();
     }
 
     /// <summary>One run of everything, shared by every case below; it is deterministic.</summary>

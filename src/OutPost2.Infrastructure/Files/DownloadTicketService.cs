@@ -21,6 +21,15 @@ public interface IDownloadTicketService
         CancellationToken ct = default);
 
     /// <summary>
+    /// As <see cref="MintAsync"/>, for attachments on a YouTrack issue or its comments
+    /// (OP2-307). The same cap, lifetime and single use; on redemption it is re-checked
+    /// against issues.read rather than mail.read.
+    /// </summary>
+    Task<IReadOnlyList<(DownloadTicket Ticket, string Token)>> MintForIssueAsync(
+        Guid userId, Guid connectionId, string issueKey, IReadOnlyList<DownloadRequest> wanted,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Spends a ticket, returning it, or null when the token is unknown, already spent or
     /// stale. Claimed before anything is fetched, so a failed download cannot be replayed.
     /// </summary>
@@ -36,9 +45,26 @@ public interface IDownloadTicketService
 public sealed class DownloadTicketService(OutPostDbContext db, ILogger<DownloadTicketService> log)
     : IDownloadTicketService
 {
-    public async Task<IReadOnlyList<(DownloadTicket Ticket, string Token)>> MintAsync(
+    public Task<IReadOnlyList<(DownloadTicket Ticket, string Token)>> MintAsync(
         Guid userId, Guid connectionId, string messageId, IReadOnlyList<DownloadRequest> wanted,
+        CancellationToken ct = default) =>
+        MintAsync(userId, connectionId, messageId, issueKey: null, "message", wanted, ct);
+
+    public Task<IReadOnlyList<(DownloadTicket Ticket, string Token)>> MintForIssueAsync(
+        Guid userId, Guid connectionId, string issueKey, IReadOnlyList<DownloadRequest> wanted,
         CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(issueKey);
+        return MintAsync(userId, connectionId, messageId: null, issueKey, "issue", wanted, ct);
+    }
+
+    /// <summary>
+    /// The one minting path. Exactly one of <paramref name="messageId"/> and
+    /// <paramref name="issueKey"/> is set; the table's check constraint refuses anything else.
+    /// </summary>
+    private async Task<IReadOnlyList<(DownloadTicket Ticket, string Token)>> MintAsync(
+        Guid userId, Guid connectionId, string? messageId, string? issueKey, string what,
+        IReadOnlyList<DownloadRequest> wanted, CancellationToken ct)
     {
         if (wanted.Count == 0) return [];
 
@@ -53,7 +79,7 @@ public sealed class DownloadTicketService(OutPostDbContext db, ILogger<DownloadT
 
         if (wanted.Count > DownloadTicket.MaxOutstanding)
             throw new TooManyTicketsException(
-                $"That message has {wanted.Count} attachments to save and I can only hand out "
+                $"That {what} has {wanted.Count} attachments to save and I can only hand out "
                 + $"{DownloadTicket.MaxOutstanding} links at a time. Ask for them a few at a "
                 + "time by number instead of all at once.");
 
@@ -75,6 +101,7 @@ public sealed class DownloadTicketService(OutPostDbContext db, ILogger<DownloadT
                 UserId = userId,
                 ConnectionId = connectionId,
                 MessageId = messageId,
+                IssueKey = issueKey,
                 AttachmentId = w.AttachmentId,
                 FileName = w.FileName,
                 SizeBytes = w.SizeBytes,
