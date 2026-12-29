@@ -151,6 +151,7 @@ public sealed class ContentSha256Tests
         builder.Services.AddSingleton(Stub<IDownloadTicketService>.Create([]).Proxy);
         builder.Services.AddSingleton(Stub<IConnectionStore>.Create([]).Proxy);
         builder.Services.AddSingleton(Stub<IMailService>.Create([]).Proxy);
+        builder.Services.AddSingleton(Stub<OutPost2.Infrastructure.Issues.IYouTrackService>.Create([]).Proxy);
         builder.Services.AddSingleton(Stub<IJobService>.Create([]).Proxy);
 
         var app = builder.Build();
