@@ -213,6 +213,17 @@ public sealed class FileAndJobTools(
         CancellationToken ct = default)
     {
         var items = await jobs.ListAsync(UserId, activeOnly, ct);
+
+        // The queue is per user, not per app, and a job's description is the mail itself —
+        // subject and recipients. A limited app (OP2-323) sees only the jobs on connections it
+        // may use, judged by the id the job was minted with, never by its stored label.
+        var visible = await connections.ListAsync(UserId, ct);
+        if (LimitedConnections.AreLimited(visible))
+        {
+            var allowed = visible.Select(c => c.Id).ToHashSet();
+            items = items.Where(j => JobConnectionId(j) is { } id && allowed.Contains(id)).ToList();
+        }
+
         if (items.Count == 0) return activeOnly ? "Nothing in progress." : "Queue is empty.";
 
         var sb = new StringBuilder();
@@ -224,6 +235,22 @@ public sealed class FileAndJobTools(
                           urls.Jobs);
 
         return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// The connection a job acts on, from its payload — every job kind carries one. Null when
+    /// it cannot be read, which a limited app treats as not its job.
+    /// </summary>
+    public static Guid? JobConnectionId(Job job)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(job.Payload);
+            return doc.RootElement.TryGetProperty("ConnectionId", out var id) && id.TryGetGuid(out var g)
+                ? g
+                : null;
+        }
+        catch (System.Text.Json.JsonException) { return null; }
     }
 
     /// <summary>

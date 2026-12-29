@@ -259,13 +259,14 @@ public sealed class PeopleTools(
         if (item is null)
             return Handles.Unknown(index, UserId, contact, "contacts");
 
+        // The connection before the kind, which quotes the subject (OP2-323).
+        var c = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
+        if (c is null) return await Handles.ConnectionUnavailable(index, connections, UserId, contact, item, "contacts", ct);
+
         if (item.Kind is not ItemKind.Contact)
             return $"\"{item.Ref}\" is "
                  + (item.Kind is ItemKind.Event ? "a calendar event" : "an email")
                  + $" — {Untrusted.Scrub(item.Subject)}. That isn't a contact.";
-
-        var c = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
-        if (c is null) return $"The {item.ConnectionLabel} connection has gone.";
 
         var cap = c.Capabilities.FirstOrDefault(x => x.Name == Capabilities.ContactsWrite);
         if (cap is null)

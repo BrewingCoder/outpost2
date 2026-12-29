@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Http.Extensions;
+using OutPost2.Core.Auth;
 using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Connections;
 using OutPost2.Web.Connections;
@@ -124,20 +125,35 @@ public static class OAuthEndpoints
 
         // The consent form posts here.
         app.MapPost("/oauth/approve", async (
-            HttpContext ctx, IOAuthService oauth,
+            HttpContext ctx, IOAuthService oauth, IConnectionStore store,
             [FromForm] string client_id, [FromForm] string redirect_uri,
             [FromForm] string code_challenge, [FromForm] string? state,
-            [FromForm] string? connections) =>
+            [FromForm] string? access) =>
         {
             var client = await oauth.FindClientAsync(client_id);
             if (client is null || !client.Redirects().Contains(redirect_uri, StringComparer.Ordinal))
                 return Results.BadRequest("Invalid client or redirect.");
 
-            var scope = (connections ?? "")
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            // Read as every value posted under the name, not bound as one string: binding
+            // joined them with commas, and a label containing a comma split in two.
+            var ticked = (await ctx.Request.ReadFormAsync())["connections"]
+                .Where(v => v is not null).Select(v => v!).ToList();
+
+            var userId = ctx.User.UserId();
+            var (limit, problem) = ConsentedLimit(access, ticked, await store.ListAsync(userId));
+
+            // Back to the same consent screen, saying what was missing. Nothing has been
+            // granted, and the person is mid-decision, so a bare 400 would strand them.
+            if (limit is null)
+                return Results.Redirect(
+                    $"/authorize?client_id={Uri.EscapeDataString(client_id)}" +
+                    $"&redirect_uri={Uri.EscapeDataString(redirect_uri)}" +
+                    $"&code_challenge={Uri.EscapeDataString(code_challenge)}" +
+                    $"&state={Uri.EscapeDataString(state ?? "")}" +
+                    $"&error={Uri.EscapeDataString(problem!)}");
 
             var code = await oauth.IssueAuthCodeAsync(
-                client_id, ctx.User.UserId(), redirect_uri, code_challenge, scope);
+                client_id, userId, redirect_uri, code_challenge, limit);
 
             var sep = redirect_uri.Contains('?') ? "&" : "?";
             var back = $"{redirect_uri}{sep}code={Uri.EscapeDataString(code)}";
@@ -184,6 +200,57 @@ public static class OAuthEndpoints
         }).RequireAuthorization();
     }
 
+    /// <summary>
+    /// Why a consent was sent back, by code. The consent page shows the sentence for a code
+    /// and ignores anything else, so a crafted link cannot put words of its own on the one
+    /// page where somebody decides whether to trust an app.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> ConsentProblems = new Dictionary<string, string>
+    {
+        ["choose"] = "Choose whether this app can use every connection, or only the ones you tick.",
+        ["tick"] = "Tick at least one connection, or choose every connection.",
+        ["both"] = "You chose every connection and also ticked some. Choose one or the other.",
+    };
+
+    /// <summary>
+    /// What the consent form said, as a limit — or which of <see cref="ConsentProblems"/>
+    /// it ran into (OP2-323).
+    /// <para>
+    /// "All" is a choice the person makes, never what an empty form means: an empty list
+    /// meaning "no restriction" is how a limit fails open. Ticked connections are ids, and
+    /// only ids of this user's own connections count — the form is posted by a browser and
+    /// can say anything.
+    /// </para>
+    /// </summary>
+    public static (ConnectionLimit? Limit, string? Problem) ConsentedLimit(
+        string? access, IReadOnlyList<string>? ticked, IReadOnlyList<Core.Connections.Connection> owned)
+    {
+        var boxes = (ticked ?? []).Where(t => !string.IsNullOrWhiteSpace(t)).ToList();
+
+        switch (access?.Trim())
+        {
+            case "all" when boxes.Count > 0:
+                return (null, "both");
+
+            case "all":
+                return (ConnectionLimit.All, null);
+
+            case "some":
+                var mine = owned.Select(c => c.Id).ToHashSet();
+                var ids = boxes
+                    .Select(b => Guid.TryParse(b, out var g) ? g : Guid.Empty)
+                    .Where(mine.Contains)
+                    .ToList();
+
+                return ids.Count == 0
+                    ? (null, "tick")
+                    : (ConnectionLimit.Only(ids), null);
+
+            default:
+                return (null, "choose");
+        }
+    }
+
     public sealed record RegistrationRequest(
         [property: JsonPropertyName("client_name")] string? ClientName,
         [property: JsonPropertyName("redirect_uris")] string[]? RedirectUris);
@@ -218,6 +285,12 @@ public static class OAuthEndpoints
 /// </summary>
 public sealed class McpBearerMiddleware(RequestDelegate next, string publicBaseUrl)
 {
+    /// <summary>The authentication type of the principal built here. Only this one is ever limited.</summary>
+    public const string AuthenticationType = "mcp";
+
+    /// <summary>Which connections the token reaches, as <see cref="ConnectionLimit.ToClaim"/> wrote it.</summary>
+    public const string LimitClaim = "op2:connections";
+
     public async Task InvokeAsync(HttpContext ctx, IOAuthService oauth)
     {
         var header = ctx.Request.Headers.Authorization.ToString();
@@ -235,11 +308,13 @@ public sealed class McpBearerMiddleware(RequestDelegate next, string publicBaseU
             return;
         }
 
-        var identity = new ClaimsIdentity("mcp");
+        var identity = new ClaimsIdentity(AuthenticationType);
         identity.AddClaim(new Claim("op2:uid", token.UserId.ToString()));
         identity.AddClaim(new Claim("op2:client", token.ClientId));
-        if (token.ConnectionScope.Length > 0)
-            identity.AddClaim(new Claim("op2:connections", token.ConnectionScope.Replace('\n', ',')));
+
+        // Always written, "all" included: RequestConnectionLimit reads a missing claim as
+        // Nothing, so an absent limit can only ever fail closed (OP2-323).
+        identity.AddClaim(new Claim(LimitClaim, token.Limit().ToClaim()));
 
         ctx.User = new ClaimsPrincipal(identity);
         await next(ctx);

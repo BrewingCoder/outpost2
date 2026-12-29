@@ -76,9 +76,17 @@ builder.Services.AddDataProtection()
 // Serialised, because the DbContext behind it is scoped per request and several tools fan
 // out across mailboxes — which made six concurrent users of one context and turned a
 // database error into a confident "Nothing found" (OP2-239).
+//
+// Outermost, the Claude app's connection limit (OP2-323). Every tool, and every provider
+// service behind one, reaches connections through this one registration, so enforcing it
+// here covers all of them at once. It decides per call: a cookie page, a job or a ticket
+// redemption has no MCP token behind it and sees everything, exactly as before.
 builder.Services.AddScoped<ConnectionStore>();
+builder.Services.AddScoped<OutPost2.Core.Auth.IConnectionLimitSource, RequestConnectionLimit>();
 builder.Services.AddScoped<IConnectionStore>(sp =>
-    new SerialisedConnectionStore(sp.GetRequiredService<ConnectionStore>()));
+    new LimitedConnectionStore(
+        new SerialisedConnectionStore(sp.GetRequiredService<ConnectionStore>()),
+        sp.GetRequiredService<OutPost2.Core.Auth.IConnectionLimitSource>()));
 builder.Services.AddScoped<IPendingConnectionStore, PendingConnectionStore>();
 builder.Services.AddScoped<IMicrosoftConnectionService, MicrosoftConnectionService>();
 

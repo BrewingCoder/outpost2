@@ -54,9 +54,15 @@ public sealed partial class MailTools(
     [Description("List the user's named connections — which mailboxes and trackers are available, and their health.")]
     public async Task<string> ListConnections(CancellationToken ct)
     {
+        // Only what this app may use, when it was limited at consent (OP2-323) — the store
+        // has already filtered, so a limited app with nothing left is told that, rather than
+        // that the user has no connections.
         var all = await connections.ListAsync(UserId, ct);
         if (all.Count == 0)
-            return $"No connections set up yet. Add one at {urls.Connections}";
+            return LimitedConnections.AreLimited(all)
+                ? "This app can't use any of your connections. Which ones it may use is chosen "
+                  + "when it is connected; disconnect and reconnect it to choose again."
+                : $"No connections set up yet. Add one at {urls.Connections}";
 
         var sb = new StringBuilder();
         foreach (var c in all)
@@ -1852,15 +1858,18 @@ public sealed partial class MailTools(
         if (item is null)
             return new(null, null, Handles.Unknown(index, UserId, message, "messages"));
 
+        // The connection before the kind, so the kind answer below — which quotes the
+        // subject — is only ever given about a connection this app may use (OP2-323).
+        var c = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
+        if (c is null)
+            return new(null, null, await Handles.ConnectionUnavailable(index, connections, UserId, message, item, "messages", ct));
+
         // Handles are shared with the calendar, so an ordinal said after a list of events
         // lands here pointing at a meeting. Say what it is instead of asking Graph for a
         // message by an event id and reporting "that message no longer exists".
         if (item.Kind is not ItemKind.Mail)
             return new(null, null,
                 $"\"{item.Ref}\" is a calendar event — {item.Subject}. Use the calendar tools for it.");
-
-        var c = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
-        if (c is null) return new(null, null, $"The {item.ConnectionLabel} connection has gone.");
 
         // A connection of a kind this build has no mail implementation for (OP2-278). Said
         // here, once, because every tool that acts on a message comes through this — the

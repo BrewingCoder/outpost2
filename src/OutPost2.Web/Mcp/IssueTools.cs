@@ -34,9 +34,10 @@ public sealed class IssueTools(
         // Filtered to this provider before resolving. Capability names are meant to be
         // provider-agnostic, so without this a connection for a different provider could
         // win a label match and then be called with an API it does not speak.
+        // Narrow, not Where: a limited app's list stays marked limited, so the resolver
+        // words an out-of-reach name as such (OP2-323).
         var candidates = (await connections.ListAsync(UserId, ct))
-            .Where(c => c.Provider == ProviderKind.YouTrack)
-            .ToList();
+            .Narrow(c => c.Provider == ProviderKind.YouTrack);
 
         var r = ConnectionResolver.Resolve(candidates, capability, connection, isWrite);
 

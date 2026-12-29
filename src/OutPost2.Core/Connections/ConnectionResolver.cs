@@ -50,7 +50,7 @@ public static class ConnectionResolver
             if (AllTokens.Contains(label.Trim()))
             {
                 return capable.Count == 0
-                    ? ConnectionResolution.None(capability, unusable)
+                    ? ConnectionResolution.None(capability, unusable, LimitedConnections.AreLimited(candidates))
                     : ConnectionResolution.FanOut(capable, unusable);
             }
 
@@ -70,7 +70,8 @@ public static class ConnectionResolver
                 : ConnectionResolution.UnknownLabel(label.Trim(), candidates);
         }
 
-        if (capable.Count == 0) return ConnectionResolution.None(capability, unusable);
+        if (capable.Count == 0)
+            return ConnectionResolution.None(capability, unusable, LimitedConnections.AreLimited(candidates));
 
         // Nothing is chosen on the user's behalf unless they nominated it. Being the only
         // candidate is not consent: a provider with no default means "always name one",
@@ -171,7 +172,12 @@ public sealed record ConnectionResolution
             : $"Which one — {Names(cs)}?",
     };
 
-    public static ConnectionResolution None(string capability, IReadOnlyList<Connection>? degraded = null) => new()
+    /// <param name="limited">
+    /// The candidates were a limited app's (OP2-323). "No connection set up for that" would
+    /// then be false — the user may well have one, just not one this app may use.
+    /// </param>
+    public static ConnectionResolution None(
+        string capability, IReadOnlyList<Connection>? degraded = null, bool limited = false) => new()
     {
         Kind = ResolutionKind.None,
         Degraded = degraded ?? [],
@@ -181,6 +187,7 @@ public sealed record ConnectionResolution
         // says WHY — which, for a missing consent, is the part that gets it fixed.
         SpokenSummary = (degraded ?? []) switch
         {
+            [] when limited => "None of the connections this app can use can do that.",
             [] => "No connection set up for that yet.",
             [var only] => Explain(only, capability),
             var many => $"{Names(many)} could do that, but none of them has permission for it yet. "
@@ -292,11 +299,21 @@ public sealed record ConnectionResolution
             : $"{c.Label} is still waiting on your admin to approve it.";
     }
 
+    /// <summary>
+    /// A name that matches nothing in <paramref name="all"/>.
+    /// <para>
+    /// For a limited app (OP2-323) the candidates are only what it may use, so a name can be
+    /// missing because it does not exist or because it is out of reach — and the answer has
+    /// to be the same sentence either way, without echoing the name, or the difference
+    /// between the two would confirm which connections exist.
+    /// </para>
+    /// </summary>
     public static ConnectionResolution UnknownLabel(string label, IReadOnlyList<Connection> all) => new()
     {
         Kind = ResolutionKind.UnknownLabel,
         Connections = all,
-        SpokenSummary = all.Count == 0
+        SpokenSummary = LimitedConnections.AreLimited(all) ? LimitedConnections.Refusal(all)
+            : all.Count == 0
             ? $"You don't have a connection called {label}, and none set up yet."
             : $"No connection called {label}. You have {Names(all)}.",
     };

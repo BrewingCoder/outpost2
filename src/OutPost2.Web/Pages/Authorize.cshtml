@@ -56,6 +56,37 @@
     <section class="op-group" aria-labelledby="h-what">
         <div class="op-group__head"><h2 class="op-h2" id="h-what">If you allow, Claude can</h2></div>
 
+        @if (Model.Error is { } error)
+        {
+            <div class="op-note op-note--warn" role="alert">
+                @Icons.Warn()
+                <span>@error</span>
+            </div>
+        }
+
+        @*
+            An explicit choice, not "tick nothing for everything" (OP2-323). An empty form
+            meaning "no restriction" is how a limit fails open, and "including ones you add
+            later" is the half of "all" nobody reads unless it is the thing they click.
+        *@
+        <fieldset class="op-field" style="border:0;padding:0;margin:0 0 16px;display:grid;gap:8px">
+            <legend class="op-field__label">Which connections</legend>
+            <label class="op-row" style="gap:8px;cursor:pointer">
+                <input type="radio" name="access" value="all" required style="width:20px;height:20px" />
+                <span><strong>All, including ones added later</strong></span>
+            </label>
+            @if (Model.Connections.Count > 0)
+            {
+                <label class="op-row" style="gap:8px;cursor:pointer">
+                    <input type="radio" name="access" value="some" required style="width:20px;height:20px" />
+                    <span>
+                        <strong>Only the ones I tick below</strong> — the safer choice: a connector
+                        on your phone can be limited, leaving work mail out of reach.
+                    </span>
+                </label>
+            }
+        </fieldset>
+
         @if (Model.Connections.Count == 0)
         {
             <div class="op-note op-note--warn">
@@ -68,14 +99,6 @@
         }
         else
         {
-            <div class="op-rule">
-                <span class="op-rule__value">@Icons.Ask() Tick nothing to allow every connection</span>
-                <span class="op-rule__why">
-                    Including ones you add later. Ticking only some is the safer choice: a
-                    connector on your phone can be limited, leaving work mail out of reach.
-                </span>
-            </div>
-
             @foreach (var c in Model.Connections)
             {
                 <article class="op-channel">
@@ -84,10 +107,12 @@
                             <span class="op-callsign">@c.Label</span>
                             <span class="op-channel__acct">@ConnectionsModel.AccountLine(c)</span>
                         </div>
+                        @* The id, never the label: a label changes on rename, and a different
+                           connection can later be given the same one. *@
                         <label class="op-row" style="gap:8px;cursor:pointer">
-                            <input type="checkbox" name="connections" value="@c.Label" id="c-@c.Id"
+                            <input type="checkbox" name="connections" value="@c.Id" id="c-@c.Id"
                                    style="width:20px;height:20px" />
-                            <span>Limit to this one</span>
+                            <span>Allow this one</span>
                         </label>
                     </div>
 
