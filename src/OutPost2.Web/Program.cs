@@ -171,8 +171,11 @@ builder.Services.AddHttpClient(OutPost2.Infrastructure.Issues.YouTrackService.Fi
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromMinutes(2))
     .ConfigurePrimaryHttpMessageHandler(sp =>
     {
-        var handler = TrustedRootHandler(sp);
-        if (handler is HttpClientHandler h) h.AllowAutoRedirect = false;
+        // Refuse to start rather than silently follow redirects if the handler type changes.
+        if (TrustedRootHandler(sp) is not HttpClientHandler handler)
+            throw new InvalidOperationException(
+                "The YouTrack file client needs an HttpClientHandler so redirects can be switched off.");
+        handler.AllowAutoRedirect = false;
         return handler;
     });
 builder.Services.AddHttpClient("github")
