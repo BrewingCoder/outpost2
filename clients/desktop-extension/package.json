@@ -1,0 +1,24 @@
+{
+  "name": "outpost2-desktop-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Desktop extension that PUTs a local file to an OutPost2 one-use staging link.",
+  "license": "Elastic-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test \"test/**/*.test.js\"",
+    "pack": "node scripts/pack.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@anthropic-ai/mcpb": "2.1.2",
+    "esbuild": "0.28.2"
+  }
+}
