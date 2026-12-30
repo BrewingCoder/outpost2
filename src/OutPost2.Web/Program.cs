@@ -296,12 +296,16 @@ if (gh.IsConfigured)
                     .LogWarning("Denied sign-in for GitHub user {Login} (id {Id}) — not on the allowlist.",
                                 login, idClaim ?? "null");
 
-                // Stashed for OnRemoteFailure, which is where the redirect happens and
-                // which can no longer see the identity. Naming the refused account is the
-                // difference between "not authorised" and "you used the wrong login".
+                // Stashed for OnTicketReceived, which is where the refusal is enforced.
+                // Naming the refused account is the difference between "not authorised"
+                // and "you used the wrong login".
                 ctx.HttpContext.Items["op2:denied-login"] = login;
 
-                ctx.Fail($"GitHub user {login} is not authorised to use Outpost.");
+                // NOT ctx.Fail(). OAuthHandler builds the ticket from ctx.Principal after
+                // this event and never looks at its Result, so Fail here refused nobody:
+                // a GitHub account off the allowlist got a session cookie, just one with
+                // no op2:uid (found while testing OP2-343). Returning without the claim
+                // is what refuses it, in OnTicketReceived below.
                 return;
             }
 
@@ -316,20 +320,28 @@ if (gh.IsConfigured)
             ctx.Identity?.AddClaim(new Claim("op2:uid", user.Id.ToString()));
         };
 
+        // The allowlist's enforcement point: the last event before the cookie is issued,
+        // and one whose HandleResponse() the remote handler actually honours — it returns
+        // without signing in. Keyed on the op2:uid claim rather than on the stash, so any
+        // ticket that did not pass the gate above is refused, whatever the reason: fail
+        // closed. The claim is also what every page and endpoint scopes data by, so a
+        // session without it was never usable, only broken (500s) and wrongly signed in.
+        o.Events.OnTicketReceived = ctx =>
+        {
+            if (ctx.Principal?.FindFirst("op2:uid") is not null) return Task.CompletedTask;
+
+            ctx.Response.Redirect(DeniedUrl(
+                ctx.HttpContext.Items["op2:denied-login"] as string, ctx.ReturnUri));
+            ctx.HandleResponse();
+            return Task.CompletedTask;
+        };
+
+        // Everything else that goes wrong on the way back from GitHub: the user cancelled,
+        // the state or correlation cookie did not check out, GitHub refused the code.
         o.Events.OnRemoteFailure = ctx =>
         {
-            var denied = ctx.HttpContext.Items["op2:denied-login"] as string;
-
-            // Where the refused attempt was headed, so "sign in with a different account"
-            // can still finish the consent flow it interrupted (OP2-343). It came out of
-            // our own protected state, but is sanitised again: the denied page turns it
-            // into a link, and that must never be able to point off this host.
-            var query = new List<string>();
-            if (denied is not null) query.Add("login=" + Uri.EscapeDataString(denied));
-            var back = LocalReturnUrl.AsQuery(ctx.Properties?.RedirectUri);
-            if (back.Length > 0) query.Add(back);
-
-            ctx.Response.Redirect(query.Count == 0 ? "/denied" : "/denied?" + string.Join('&', query));
+            ctx.Response.Redirect(DeniedUrl(
+                ctx.HttpContext.Items["op2:denied-login"] as string, ctx.Properties?.RedirectUri));
             ctx.HandleResponse();
             return Task.CompletedTask;
         };
@@ -458,6 +470,19 @@ app.MapPost("/signout", async (HttpContext ctx) =>
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
 
 await app.RunAsync();
+
+// Where a refused sign-in goes. The return address rides along so "sign in with a
+// different account" can still finish the consent flow it interrupted (OP2-343). It came
+// out of our own protected state, but is sanitised again: the denied page turns it into a
+// link, and that must never be able to point off this host.
+static string DeniedUrl(string? login, string? returnUrl)
+{
+    var query = new List<string>();
+    if (login is not null) query.Add("login=" + Uri.EscapeDataString(login));
+    var back = LocalReturnUrl.AsQuery(returnUrl);
+    if (back.Length > 0) query.Add(back);
+    return query.Count == 0 ? "/denied" : "/denied?" + string.Join('&', query);
+}
 
 // The endpoints an MCP client reaches with fetch(), and therefore the only ones that need
 // to answer a preflight. /oauth/authorize is missing on purpose: the browser navigates to

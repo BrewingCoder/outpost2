@@ -280,6 +280,53 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     }
 
     [SkippableFact]
+    public async Task A_refused_account_is_still_denied_and_its_retry_keeps_the_way_back()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+        using var browser = Browser();
+
+        var clientId = await RegisterAsync(browser);
+        var authorize = AuthorizeUrl(clientId);
+
+        using var toGitHub = await browser.GetAsync("/signin/github?returnUrl=" + Uri.EscapeDataString(authorize));
+        SealedState(toGitHub, out var state);
+
+        // The allowlist must win. It did not, before this test existed: ctx.Fail() in
+        // OnCreatingTicket is ignored by OAuthHandler, so a refused account came back
+        // here signed in, minus the op2:uid every page needs.
+        using var back = await browser.GetAsync($"/signin-github?code=refused&state={Uri.EscapeDataString(state)}");
+        var denied = Local(back);
+        Assert.StartsWith("/denied?", denied);
+        var dq = HttpUtility.ParseQueryString(new Uri("https://localhost" + denied).Query);
+        Assert.Equal("synthetic-refused", dq["login"]);
+        Assert.Equal(authorize, dq["returnUrl"]);
+
+        // No session was issued, and no product user was created for the account.
+        Assert.DoesNotContain(back.Headers.TryGetValues("Set-Cookie", out var set) ? set : [],
+            v => v.StartsWith("op2.auth=", StringComparison.Ordinal));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<OutPostDbContext>();
+            Assert.False(await db.Users.AnyAsync(u => u.GitHubUserId == RefusedId));
+        }
+
+        // Still signed out: the authorize URL sends to sign-in again, not to consent.
+        using var again = await browser.GetAsync(authorize);
+        Assert.StartsWith("/signin?", Local(again));
+
+        // "Sign in with a different account" goes back to the same consent flow.
+        using var page = await browser.GetAsync(denied);
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        var m = RetryButton.Match(await page.Content.ReadAsStringAsync());
+        Assert.True(m.Success, "the denied page has no retry link");
+        var retry = WebUtility.HtmlDecode(m.Groups[1].Value);
+        Assert.Contains("prompt=select_account", retry);
+
+        using var retried = await browser.GetAsync(retry);
+        Assert.Equal(authorize, SealedState(retried, out _).RedirectUri);
+    }
+
+    [SkippableFact]
     public async Task A_page_that_requires_sign_in_challenges_with_its_own_address()
     {
         Skip.IfNot(_factory.Available, _factory.Why);
