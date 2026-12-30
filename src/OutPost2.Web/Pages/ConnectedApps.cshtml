@@ -38,14 +38,7 @@ else
                 </div>
 
                 <div class="op-channel__acct">
-                    @if (t.Connections().Count == 0)
-                    {
-                        <text>Can reach <b>every connection</b>.</text>
-                    }
-                    else
-                    {
-                        <text>Limited to @string.Join(", ", t.Connections().Select(x => $"“{x}”")).</text>
-                    }
+                    @ConnectedAppsModel.Reach(t.Limit(), Model.Names)
                 </div>
 
                 <div class="op-channel__meta">

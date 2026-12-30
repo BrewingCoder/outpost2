@@ -29,9 +29,19 @@ public class AuthorizeModel(IOAuthService oauth, IConnectionStore store) : PageM
 
     public string SignedInAs { get; private set; } = "";
 
+    /// <summary>
+    /// Why the last submission was sent back, if it was. Nothing has been granted. Looked up
+    /// from a code, never taken from the URL as text: this is the page a person decides to
+    /// trust an app on, and a link must not be able to write on it.
+    /// </summary>
+    public string? Error { get; private set; }
+
     public async Task<IActionResult> OnGetAsync(
-        string client_id, string redirect_uri, string code_challenge, string? state)
+        string client_id, string redirect_uri, string code_challenge, string? state, string? error = null)
     {
+        Error = error is not null && OutPost2.Web.Mcp.OAuthEndpoints.ConsentProblems.TryGetValue(error, out var said)
+            ? said
+            : null;
         var client = await oauth.FindClientAsync(client_id);
         if (client is null) return BadRequest("Unknown client.");
 

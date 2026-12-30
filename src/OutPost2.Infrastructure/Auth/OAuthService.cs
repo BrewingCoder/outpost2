@@ -11,9 +11,13 @@ public interface IOAuthService
     Task<OAuthClient> RegisterClientAsync(string clientName, IEnumerable<string> redirectUris, CancellationToken ct = default);
     Task<OAuthClient?> FindClientAsync(string clientId, CancellationToken ct = default);
 
+    /// <param name="limit">
+    /// Which connections the grant reaches. Always explicit: the consent page has to have
+    /// asked, and <see cref="ConnectionLimit.All"/> is an answer, not a default.
+    /// </param>
     Task<string> IssueAuthCodeAsync(
         string clientId, Guid userId, string redirectUri, string codeChallenge,
-        IEnumerable<string> connectionScope, CancellationToken ct = default);
+        ConnectionLimit limit, CancellationToken ct = default);
 
     Task<TokenGrant?> RedeemCodeAsync(
         string code, string clientId, string redirectUri, string codeVerifier, CancellationToken ct = default);
@@ -58,7 +62,7 @@ public sealed class OAuthService(OutPostDbContext db) : IOAuthService
 
     public async Task<string> IssueAuthCodeAsync(
         string clientId, Guid userId, string redirectUri, string codeChallenge,
-        IEnumerable<string> connectionScope, CancellationToken ct = default)
+        ConnectionLimit limit, CancellationToken ct = default)
     {
         var code = Base64Url(RandomNumberGenerator.GetBytes(32));
 
@@ -69,7 +73,7 @@ public sealed class OAuthService(OutPostDbContext db) : IOAuthService
             UserId = userId,
             RedirectUri = redirectUri,
             CodeChallenge = codeChallenge,
-            ConnectionScope = string.Join('\n', connectionScope),
+            ConnectionScope = limit.ToStored(),
             ExpiresAt = DateTimeOffset.UtcNow.Add(CodeLifetime),
         });
 
