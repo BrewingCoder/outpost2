@@ -56,20 +56,73 @@ public sealed class IssueTools(
     }
 
     [McpServerTool(Name = "list_projects", ReadOnly = true, OpenWorld = true)]
-    [Description("List projects on a YouTrack connection.")]
+    [Description("List projects on a YouTrack connection. Give a project's short name to see instead the fields an issue there has — which must be set at creation, and the values each takes — to pass as create_issue's fields.")]
     public async Task<string> ListProjects(
         [Description("Connection name, e.g. 'lab'. Required unless a default tracker has been set.")] string? connection = null,
+        [Description("A project's short name, e.g. OP2, to list its fields and their allowed values. Omit to list the projects.")] string? project = null,
         CancellationToken ct = default)
     {
         var (c, msg) = await ResolveAsync(connection, Capabilities.IssuesRead, false, ct);
         if (c is null) return msg!;
 
-        var projects = await youtrack.ListProjectsAsync(c, ct);
-        if (projects.Count == 0) return $"No projects on {c.Label}.";
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(project))
+            {
+                var (p, fields) = await youtrack.GetProjectFieldsAsync(c, project, ct);
+                return DescribeFields(p, fields, c.Label);
+            }
 
-        return $"Projects on {c.Label}:\n" +
-               string.Join("\n", projects.Select(p => $"- {Untrusted.Scrub(p.ShortName)} — {Untrusted.Scrub(p.Name)}"));
+            var projects = await youtrack.ListProjectsAsync(c, ct);
+            if (projects.Count == 0) return $"No projects on {c.Label}.";
+
+            return $"Projects on {c.Label}:\n" +
+                   string.Join("\n", projects.Select(p => $"- {Untrusted.Scrub(p.ShortName)} — {Untrusted.Scrub(p.Name)}"));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { return Failed(ex, c.Label); }
     }
+
+    /// <summary>
+    /// A project's fields, one per line: what each takes, and whether it must be given. Names
+    /// and values are the project admin's words, so each is scrubbed to a single line.
+    /// </summary>
+    public static string DescribeFields(ProjectSummary p, IReadOnlyList<ProjectField> fields, string label)
+    {
+        if (fields.Count == 0) return $"{Untrusted.Scrub(p.ShortName)} on {label} has no custom fields.";
+
+        var sb = new StringBuilder($"Fields of {Untrusted.Scrub(p.ShortName)} on {label} "
+                                   + "(pass any of them to create_issue as fields, by name):\n");
+        foreach (var f in fields)
+        {
+            var need = f.NeedsValue ? "REQUIRED, no default"
+                : !f.CanBeEmpty ? $"required, defaults to {string.Join(", ", f.Defaults)}"
+                : "optional";
+            sb.AppendLine($"- {Untrusted.Scrub(f.Name)} ({Untrusted.Scrub(need)}): {Untrusted.Scrub(f.Accepts())}");
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// A failed call, in words the model can act on (OP2-342). Our messages and YouTrack's
+    /// quoted reason are both scrubbed to one line: the reason is the provider's text. A
+    /// transport failure says only that YouTrack could not be reached — its message can carry
+    /// the address.
+    /// </summary>
+    private static string Failed(Exception ex, string label) => ex switch
+    {
+        InvalidOperationException ioe => Untrusted.Scrub(ioe.Message),
+        HttpRequestException h => $"YouTrack on {label} could not be reached"
+                                  + (h.StatusCode is { } code ? $" (HTTP {(int)code})" : "") + ".",
+        _ => throw ex,
+    };
+
+    /// <summary>
+    /// What a failed write left behind. A refusal means YouTrack did nothing; a connection that
+    /// broke may have broken after YouTrack acted, so that is said rather than guessed.
+    /// </summary>
+    private static string Outcome(Exception ex, string refused, string thing) => ex is HttpRequestException
+        ? $" {thing} MAY OR MAY NOT have gone through — check before trying again."
+        : " " + refused;
 
     [McpServerTool(Name = "search_issues", ReadOnly = true, OpenWorld = true)]
     [Description("Search issues using YouTrack query syntax, e.g. 'project: OP2 State: Open' or 'for: me'.")]
@@ -82,7 +135,9 @@ public sealed class IssueTools(
         var (c, msg) = await ResolveAsync(connection, Capabilities.IssuesRead, false, ct);
         if (c is null) return msg!;
 
-        var issues = await youtrack.SearchAsync(c, query, count, ct);
+        IReadOnlyList<IssueSummary> issues;
+        try { issues = await youtrack.SearchAsync(c, query, count, ct); }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { return Failed(ex, c.Label); }
         if (issues.Count == 0) return $"No issues match \"{query}\" on {c.Label}.";
 
         var sb = new StringBuilder($"{issues.Count} issue{(issues.Count == 1 ? "" : "s")} on {c.Label}:\n");
@@ -109,7 +164,9 @@ public sealed class IssueTools(
         var (c, msg) = await ResolveAsync(connection, Capabilities.IssuesRead, false, ct);
         if (c is null) return msg!;
 
-        var i = await youtrack.GetIssueAsync(c, issueKey, ct);
+        IssueDetail? i;
+        try { i = await youtrack.GetIssueAsync(c, issueKey, ct); }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { return Failed(ex, c.Label); }
         if (i is null) return $"No issue {issueKey} on {c.Label}.";
 
         // 0 is "not asked", not "comment zero": a client that fills in defaults sends it,
@@ -626,12 +683,13 @@ public sealed class IssueTools(
     }
 
     [McpServerTool(Name = "create_issue", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = true)]
-    [Description("Create an issue. Always name the connection and project.")]
+    [Description("Create an issue. Always name the connection and project. Custom fields can be set as it is created with fields, a map of field name to value, e.g. {\"Type\": \"Task\", \"Subsystem\": \"Portal\", \"Story Points\": \"3\", \"Assignee\": \"jane.doe\"}. Names and list values are matched ignoring case; a user is given by login; several values for a multi-value field are comma separated; dates are YYYY-MM-DD; durations like 2h 30m. A name or value the project does not have is refused with the valid choices and nothing is created. If YouTrack refuses the issue, the reply gives its reason and names any required fields that were not given, with their values: ask the user, then call again with fields. list_projects with project shows a project's fields beforehand.")]
     public async Task<string> CreateIssue(
         [Description("Project short name, e.g. OP2.")] string project,
         [Description("Issue summary.")] string summary,
         [Description("Longer description. Optional.")] string? description = null,
         [Description("Connection name, e.g. 'lab'. Required unless a default tracker has been set.")] string? connection = null,
+        [Description("Custom fields to set at creation, as field name to value, e.g. {\"Type\": \"Task\", \"Story Points\": \"3\"}. Optional; every value is a string.")] Dictionary<string, string>? fields = null,
         CancellationToken ct = default)
     {
         // isWrite: creating in the wrong tracker is visible to a whole team.
@@ -640,10 +698,14 @@ public sealed class IssueTools(
 
         try
         {
-            var key = await youtrack.CreateIssueAsync(c, project, summary, description, ct);
+            var key = await youtrack.CreateIssueAsync(c, project, summary, description, fields, ct);
             return $"Created {Untrusted.Scrub(key)} on {c.Label}.";
         }
-        catch (InvalidOperationException ex) { return Untrusted.Scrub(ex.Message); }
+        catch (InvalidOperationException ex) { return Failed(ex, c.Label); }
+        catch (HttpRequestException ex)
+        {
+            return Failed(ex, c.Label) + Outcome(ex, "", "The new issue") + " search_issues shows whether it was created.";
+        }
     }
 
     [McpServerTool(Name = "comment_on_issue", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = true)]
@@ -657,7 +719,8 @@ public sealed class IssueTools(
         var (c, msg) = await ResolveAsync(connection, Capabilities.IssuesWrite, true, ct);
         if (c is null) return msg!;
 
-        await youtrack.CommentAsync(c, issueKey, text, ct);
+        try { await youtrack.CommentAsync(c, issueKey, text, ct); }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { return Failed(ex, c.Label) + Outcome(ex, "The comment was not added.", "The comment"); }
         return $"Commented on {issueKey}.";
     }
 
@@ -813,7 +876,8 @@ public sealed class IssueTools(
         var (c, msg) = await ResolveAsync(connection, Capabilities.IssuesWrite, true, ct);
         if (c is null) return msg!;
 
-        await youtrack.ApplyCommandAsync(c, issueKey, command, ct);
+        try { await youtrack.ApplyCommandAsync(c, issueKey, command, ct); }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { return Failed(ex, c.Label) + Outcome(ex, "Nothing was changed.", "The command"); }
         return $"Applied \"{command}\" to {issueKey}.";
     }
 
@@ -837,6 +901,6 @@ public sealed class IssueTools(
             var p = await youtrack.CreateProjectAsync(c, name, shortName, ct);
             return $"Created project {Untrusted.Scrub(p.ShortName)} ({Untrusted.Scrub(p.Name)}) on {c.Label}.";
         }
-        catch (InvalidOperationException ex) { return Untrusted.Scrub(ex.Message); }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { return Failed(ex, c.Label); }
     }
 }

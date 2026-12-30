@@ -95,7 +95,20 @@ public interface IYouTrackService
     Task<IReadOnlyList<ProjectSummary>> ListProjectsAsync(Connection c, CancellationToken ct = default);
     Task<IReadOnlyList<IssueSummary>> SearchAsync(Connection c, string query, int top = 20, CancellationToken ct = default);
     Task<IssueDetail?> GetIssueAsync(Connection c, string issueKey, CancellationToken ct = default);
-    Task<string> CreateIssueAsync(Connection c, string projectShortName, string summary, string? description, CancellationToken ct = default);
+    /// <summary>
+    /// Creates an issue and returns its key. <paramref name="fields"/> sets custom fields by
+    /// name (OP2-344); names and values are matched against the project's own definitions and
+    /// refused, with the valid choices, when they do not match. Throws
+    /// <see cref="YouTrackRefusedException"/> with YouTrack's reason when YouTrack says no — and,
+    /// when the project has required fields that were not given, names them (OP2-342).
+    /// </summary>
+    Task<string> CreateIssueAsync(
+        Connection c, string projectShortName, string summary, string? description,
+        IReadOnlyDictionary<string, string>? fields = null, CancellationToken ct = default);
+
+    /// <summary>The custom fields a project defines, with what each takes (OP2-344).</summary>
+    Task<(ProjectSummary Project, IReadOnlyList<ProjectField> Fields)> GetProjectFieldsAsync(
+        Connection c, string projectShortName, CancellationToken ct = default);
     Task CommentAsync(Connection c, string issueKey, string text, CancellationToken ct = default);
     Task ApplyCommandAsync(Connection c, string issueKey, string command, CancellationToken ct = default);
     Task<ProjectSummary> CreateProjectAsync(Connection c, string name, string shortName, CancellationToken ct = default);
@@ -155,8 +168,8 @@ public sealed partial class YouTrackService(
     public async Task<IReadOnlyList<ProjectSummary>> ListProjectsAsync(Connection c, CancellationToken ct = default)
     {
         using var http = await ClientAsync(c, ct);
-        var r = await http.GetFromJsonAsync<List<YtProject>>(
-            "api/admin/projects?fields=id,name,shortName&$top=200", ct);
+        var r = await GetJsonAsync<List<YtProject>>(http,
+            "api/admin/projects?fields=id,name,shortName&$top=200", "the request for the project list", ct);
 
         return (r ?? []).Select(p => new ProjectSummary(p.Id, p.ShortName ?? "", p.Name ?? "")).ToList();
     }
@@ -169,7 +182,7 @@ public sealed partial class YouTrackService(
         var url = $"api/issues?query={Uri.EscapeDataString(query)}&$top={Math.Clamp(top, 1, 100)}" +
                   "&fields=id,idReadable,summary,project(shortName),customFields(name,value(name,login,fullName))";
 
-        var r = await http.GetFromJsonAsync<List<YtIssue>>(url, ct);
+        var r = await GetJsonAsync<List<YtIssue>>(http, url, "the search", ct);
         return (r ?? []).Select(Map).ToList();
     }
 
@@ -190,7 +203,7 @@ public sealed partial class YouTrackService(
 
         using var resp = await http.GetAsync(url, ct);
         if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
-        resp.EnsureSuccessStatusCode();
+        await EnsureOkAsync(http, resp, $"the request for {issueKey}", ct);
 
         var i = await resp.Content.ReadFromJsonAsync<YtIssue>(ct);
         if (i is null) return null;
@@ -250,7 +263,7 @@ public sealed partial class YouTrackService(
 
         using var resp = await http.GetAsync(url, ct);
         if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
-        resp.EnsureSuccessStatusCode();
+        await EnsureOkAsync(http, resp, $"the request for {issueKey}'s attachments", ct);
 
         var i = await resp.Content.ReadFromJsonAsync<YtIssue>(ct);
         return i is null ? null : NumberAttachments(i.Attachments, i.Comments);
@@ -365,7 +378,7 @@ public sealed partial class YouTrackService(
             $"api/issues/{Uri.EscapeDataString(issueKey)}" +
             $"?fields=attachments({signed}),comments(attachments({signed}))", ct);
         if (meta.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
-        meta.EnsureSuccessStatusCode();
+        await EnsureOkAsync(http, meta, $"the request for {issueKey}'s attachments", ct);
 
         var issue = await meta.Content.ReadFromJsonAsync<YtIssue>(ct);
         var a = (issue?.Attachments ?? [])
@@ -506,25 +519,50 @@ public sealed partial class YouTrackService(
         ms is null or <= 0 ? null : DateTimeOffset.FromUnixTimeMilliseconds(ms.Value);
 
     public async Task<string> CreateIssueAsync(
-        Connection c, string projectShortName, string summary, string? description, CancellationToken ct = default)
+        Connection c, string projectShortName, string summary, string? description,
+        IReadOnlyDictionary<string, string>? fields = null, CancellationToken ct = default)
     {
         using var http = await ClientAsync(c, ct);
+        var project = await FindProjectAsync(c, projectShortName, ct);
 
-        // YouTrack wants the internal project id, not the short name a human says out loud.
-        var projects = await ListProjectsAsync(c, ct);
-        var project = projects.FirstOrDefault(p =>
-            string.Equals(p.ShortName, projectShortName, StringComparison.OrdinalIgnoreCase))
-            ?? throw new InvalidOperationException(
-                $"No project '{projectShortName}'. Available: {string.Join(", ", projects.Select(p => p.ShortName))}");
-
-        using var resp = await http.PostAsJsonAsync("api/issues?fields=idReadable", new
+        // Without fields the request is exactly what it always was: nothing extra is read,
+        // and nothing extra is sent.
+        IReadOnlyList<ProjectField>? defs = null;
+        object body = new
         {
             project = new { id = project.Id },
             summary,
             description,
-        }, ct);
+        };
 
-        resp.EnsureSuccessStatusCode();
+        if (fields is { Count: > 0 })
+        {
+            defs = await LoadFieldsAsync(http, project, ct);
+            body = new System.Text.Json.Nodes.JsonObject
+            {
+                ["project"] = new System.Text.Json.Nodes.JsonObject { ["id"] = project.Id },
+                ["summary"] = summary,
+                ["description"] = description,
+                ["customFields"] = BuildCustomFields(project.ShortName, defs, fields),
+            };
+        }
+
+        using var resp = await http.PostAsJsonAsync("api/issues?fields=idReadable", body, ct);
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            // Which required fields went unset, from the project's definitions rather than
+            // from YouTrack's wording — read now if they were not read already. Only for a
+            // refusal of the content: a 403 is about the connection, not the fields.
+            string? detail = null;
+            if (IsContentRefusal(resp.StatusCode))
+                detail = MissingRequired(defs ?? await TryLoadFieldsAsync(http, project, ct), fields?.Keys);
+
+            log.LogWarning("YouTrack refused a new issue in {Project} via {Label}: HTTP {Status}.",
+                project.ShortName, c.Label, (int)resp.StatusCode);
+            throw await RefusedAsync(http, resp, "the new issue", ct, detail);
+        }
+
         var created = await resp.Content.ReadFromJsonAsync<YtIssue>(ct);
 
         log.LogInformation("Created {Key} in {Project} via {Label}.", created?.IdReadable, project.ShortName, c.Label);
@@ -536,7 +574,7 @@ public sealed partial class YouTrackService(
         using var http = await ClientAsync(c, ct);
         using var resp = await http.PostAsJsonAsync(
             $"api/issues/{Uri.EscapeDataString(issueKey)}/comments", new { text }, ct);
-        resp.EnsureSuccessStatusCode();
+        await EnsureOkAsync(http, resp, $"the comment on {issueKey}", ct);
     }
 
     /// <summary>
@@ -552,7 +590,7 @@ public sealed partial class YouTrackService(
             query = command,
             issues = new[] { new { idReadable = issueKey } },
         }, ct);
-        resp.EnsureSuccessStatusCode();
+        await EnsureOkAsync(http, resp, $"the command on {issueKey}", ct);
     }
 
     public async Task<ProjectSummary> CreateProjectAsync(
@@ -561,7 +599,7 @@ public sealed partial class YouTrackService(
         using var http = await ClientAsync(c, ct);
 
         // A project needs a leader, and the only identity we can be sure of is the token's own.
-        var me = await http.GetFromJsonAsync<YtUser>("api/users/me?fields=id,login,fullName", ct)
+        var me = await GetJsonAsync<YtUser>(http, "api/users/me?fields=id,login,fullName", "the request for this connection's own user", ct)
                  ?? throw new InvalidOperationException("Could not identify the token's user.");
 
         using var resp = await http.PostAsJsonAsync("api/admin/projects?fields=id,name,shortName", new
@@ -571,11 +609,7 @@ public sealed partial class YouTrackService(
             leader = new { id = me.Id },
         }, ct);
 
-        if (!resp.IsSuccessStatusCode)
-        {
-            var body = await resp.Content.ReadAsStringAsync(ct);
-            throw new InvalidOperationException($"Could not create project: {body}");
-        }
+        await EnsureOkAsync(http, resp, "the new project", ct);
 
         var p = await resp.Content.ReadFromJsonAsync<YtProject>(ct);
         log.LogInformation("Created project {Short} ({Name}) via {Label}.", p?.ShortName, p?.Name, c.Label);
