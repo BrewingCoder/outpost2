@@ -248,7 +248,11 @@ var auth = builder.Services
     .AddAuthentication(o =>
     {
         o.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        o.DefaultChallengeScheme = GitHubAuthenticationDefaults.AuthenticationScheme;
+        // The cookie scheme, not GitHub: a signed-out visitor to an [Authorize] page goes to
+        // /signin and chooses to continue. Challenging GitHub directly meant that, with a
+        // live GitHub session that had already authorised the app, GitHub bounced straight
+        // back and signing out signed you in again a second later (OP2-354).
+        o.DefaultChallengeScheme = CookieAuthenticationDefaults.AuthenticationScheme;
     })
     .AddCookie(o =>
     {
@@ -473,10 +477,12 @@ app.MapGet("/signin/github", (GitHubOptions o, string? returnUrl) =>
             [GitHubAuthenticationDefaults.AuthenticationScheme])
         : Results.Redirect("/denied?reason=unconfigured"));
 
+// To the sign-in page, which is anonymous, not to "/": that requires sign-in, and its
+// challenge is what used to sign the user straight back in (OP2-354).
 app.MapPost("/signout", async (HttpContext ctx) =>
 {
     await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    return Results.Redirect("/");
+    return Results.Redirect("/signin?signedOut=1");
 });
 
 // Liveness only — deliberately unauthenticated and says nothing about internals.

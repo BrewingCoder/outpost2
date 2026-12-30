@@ -21,9 +21,13 @@ public class SignInModel(GitHubOptions github) : PageModel
     /// </summary>
     public string GitHubHref { get; private set; } = "/signin/github";
 
+    /// <summary>Arrived here from Sign out (OP2-354).</summary>
+    public bool SignedOut { get; private set; }
+
     // "ReturnUrl" is the cookie handler's parameter name: it is what LoginPath receives.
-    public void OnGet(string? returnUrl)
+    public void OnGet(string? returnUrl, string? signedOut)
     {
+        SignedOut = signedOut == "1" && User.Identity?.IsAuthenticated != true;
         var q = LocalReturnUrl.AsQuery(returnUrl);
         GitHubHref = q.Length == 0 ? "/signin/github" : "/signin/github?" + q;
     }
