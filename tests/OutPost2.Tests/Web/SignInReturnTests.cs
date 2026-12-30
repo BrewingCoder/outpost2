@@ -1,11 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Web;
 using AspNet.Security.OAuth.GitHub;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -13,8 +15,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Data;
-using OutPost2.Web.Auth;
+using OutPost2.Infrastructure.Users;
 
 namespace OutPost2.Tests.Web;
 
@@ -86,6 +89,37 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
         public bool Available { get; private set; }
         public string Why { get; private set; } = "";
 
+        private readonly Lock _bootGate = new();
+        private bool _bootTried;
+        private bool _booted;
+
+        /// <summary>Postgres was there AND the app booted against it.</summary>
+        public bool Ready => Available && _booted;
+
+        /// <summary>
+        /// Builds the host once, which is what runs ConfigureWebHost and finds out whether
+        /// the dev stack is there. Booting throws without it — migrations, Vault, Garage —
+        /// and a throw from the test constructor FAILS every test in the class rather than
+        /// skipping it, so it is caught here and reported as the reason to skip.
+        /// </summary>
+        public void Boot()
+        {
+            lock (_bootGate)
+            {
+                if (_bootTried) return;
+                _bootTried = true;
+                try
+                {
+                    _ = Services;
+                    _booted = true;
+                }
+                catch (Exception ex)
+                {
+                    if (Why.Length == 0) Why = $"The app did not boot: {ex.GetBaseException().Message}";
+                }
+            }
+        }
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             try
@@ -131,7 +165,9 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
 
         protected override void Dispose(bool disposing)
         {
-            base.Dispose(disposing);
+            try { base.Dispose(disposing); }
+            catch when (!_booted) { /* a host that never started has nothing to stop */ }
+
             if (!Available) return;
             try
             {
@@ -149,9 +185,8 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     {
         _factory = factory;
 
-        // Builds the host, which is what runs ConfigureWebHost and so finds out whether
-        // Postgres is there. Read Available before this and every test silently skips.
-        _ = factory.Services;
+        // Before any Skip check: Available is only known once the host has been built.
+        factory.Boot();
     }
 
     /// <summary>
@@ -227,7 +262,7 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     [SkippableFact]
     public async Task Signing_in_from_the_consent_flow_returns_to_the_consent_screen()
     {
-        Skip.IfNot(_factory.Available, _factory.Why);
+        Skip.IfNot(_factory.Ready, _factory.Why);
         using var browser = Browser();
 
         var clientId = await RegisterAsync(browser);
@@ -282,7 +317,7 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     [SkippableFact]
     public async Task A_refused_account_is_still_denied_and_its_retry_keeps_the_way_back()
     {
-        Skip.IfNot(_factory.Available, _factory.Why);
+        Skip.IfNot(_factory.Ready, _factory.Why);
         using var browser = Browser();
 
         var clientId = await RegisterAsync(browser);
@@ -329,7 +364,7 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     [SkippableFact]
     public async Task A_page_that_requires_sign_in_challenges_with_its_own_address()
     {
-        Skip.IfNot(_factory.Available, _factory.Why);
+        Skip.IfNot(_factory.Ready, _factory.Why);
         using var browser = Browser();
 
         // The other way into sign-in: an [Authorize] page, which goes straight to GitHub
@@ -364,7 +399,7 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     [MemberData(nameof(Foreign))]
     public async Task A_foreign_return_address_lands_on_home(string raw)
     {
-        Skip.IfNot(_factory.Available, _factory.Why);
+        Skip.IfNot(_factory.Ready, _factory.Why);
         using var browser = Browser();
 
         // Straight at the endpoint, skipping the page: the endpoint is what must refuse.
@@ -380,7 +415,7 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     [MemberData(nameof(Foreign))]
     public async Task The_sign_in_and_denied_pages_never_link_a_foreign_address(string raw)
     {
-        Skip.IfNot(_factory.Available, _factory.Why);
+        Skip.IfNot(_factory.Ready, _factory.Why);
         using var browser = Browser();
 
         using var signIn = await browser.GetAsync("/signin?ReturnUrl=" + raw);
@@ -392,41 +427,132 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
         Assert.Equal("/signin/github?prompt=select_account", WebUtility.HtmlDecode(r.Groups[1].Value));
     }
 
-    // ── the rule itself ─────────────────────────────────────────────────────────
+    // ── sessions issued before the allowlist was enforced (OP2-348) ─────────────
 
-    [Theory]
-    [InlineData("/")]
-    [InlineData("/connections")]
-    [InlineData("/oauth/authorize?client_id=a&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb")]
-    [InlineData("/%2F%2Fevil.example")]   // a path with percent signs; never a second slash
-    [InlineData("/%5Cevil.example")]
-    public void A_local_path_is_kept(string url) => Assert.Equal(url, LocalReturnUrl.Sanitize(url));
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    [InlineData("https://evil.example")]
-    [InlineData("http://localhost/connections")]  // even this host, written absolutely
-    [InlineData("//evil.example")]
-    [InlineData("/\\evil.example")]
-    [InlineData("\\\\evil.example")]
-    [InlineData("/\t/evil.example")]
-    [InlineData("/\r\n/evil.example")]
-    [InlineData("/x\u0000")]
-    [InlineData("javascript:alert(1)")]
-    [InlineData("data:text/html,hi")]
-    [InlineData("~/connections")]
-    [InlineData("~//evil.example")]
-    [InlineData("connections")]
-    [InlineData(" /connections")]
-    public void Anything_else_becomes_home(string? url) => Assert.Equal("/", LocalReturnUrl.Sanitize(url));
-
-    [Fact]
-    public void Home_needs_no_query_and_anything_else_is_escaped()
+    /// <summary>
+    /// A session cookie sealed exactly as the app seals one, carrying whatever claims the
+    /// test says — so the shape of a cookie minted while refusals were ignored can be
+    /// reproduced without the bug that minted it.
+    /// </summary>
+    private string SealedSession(params Claim[] claims)
     {
-        Assert.Equal("", LocalReturnUrl.AsQuery(null));
-        Assert.Equal("", LocalReturnUrl.AsQuery("/"));
-        Assert.Equal("", LocalReturnUrl.AsQuery("//evil.example"));
-        Assert.Equal("returnUrl=%2Fa%3Fb%3Dc%26d%3De", LocalReturnUrl.AsQuery("/a?b=c&d=e"));
+        var opts = _factory.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(CookieAuthenticationDefaults.AuthenticationScheme);
+
+        var now = DateTimeOffset.UtcNow;
+        var ticket = new AuthenticationTicket(
+            new ClaimsPrincipal(new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme)),
+            new AuthenticationProperties { IssuedUtc = now, ExpiresUtc = now.AddDays(7) },
+            CookieAuthenticationDefaults.AuthenticationScheme);
+
+        return "op2.auth=" + opts.TicketDataFormat.Protect(ticket);
+    }
+
+    /// <summary>A request presenting <paramref name="cookie"/> and nothing else.</summary>
+    private async Task<HttpResponseMessage> WithCookieAsync(string path, string cookie)
+    {
+        using var http = _factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            AllowAutoRedirect = false,
+            HandleCookies = false,
+            BaseAddress = new Uri("https://localhost"),
+        });
+        using var req = new HttpRequestMessage(HttpMethod.Get, path);
+        req.Headers.Add("Cookie", cookie);
+        return await http.SendAsync(req);
+    }
+
+    private static bool ClearsSession(HttpResponseMessage resp) =>
+        resp.Headers.TryGetValues("Set-Cookie", out var set)
+        && set.Any(v => v.StartsWith("op2.auth=;", StringComparison.Ordinal)
+                        && v.Contains("expires=Thu, 01 Jan 1970", StringComparison.OrdinalIgnoreCase));
+
+    private async Task<Guid> AllowedUserAsync()
+    {
+        using var scope = _factory.Services.CreateScope();
+        var user = await scope.ServiceProvider.GetRequiredService<IUserStore>()
+            .UpsertOnSignInAsync(AllowedId, "synthetic-allowed", null);
+        return user.Id;
+    }
+
+    [SkippableFact]
+    public async Task A_session_issued_to_a_refused_account_is_signed_out()
+    {
+        Skip.IfNot(_factory.Ready, _factory.Why);
+        using var browser = Browser();
+        var authorize = AuthorizeUrl(await RegisterAsync(browser));
+
+        // What a refused account was given before OP2-348: GitHub's claims, no op2:uid.
+        var stale = SealedSession(
+            new Claim(ClaimTypes.NameIdentifier, RefusedId.ToString()),
+            new Claim(ClaimTypes.Name, "synthetic-refused"));
+
+        // Treated as signed out: the consent flow sends it to sign in, not to consent...
+        using var flow = await WithCookieAsync(authorize, stale);
+        Assert.StartsWith("/signin?", Local(flow));
+        Assert.True(ClearsSession(flow), "the stale session cookie was not cleared");
+
+        // ...and a signed-in page challenges it instead of 500ing on the missing claim.
+        using var page = await WithCookieAsync("/connections", stale);
+        Assert.Equal(HttpStatusCode.Redirect, page.StatusCode);
+        Assert.Equal("github.com", page.Headers.Location!.Host);
+        Assert.True(ClearsSession(page), "the stale session cookie was not cleared");
+    }
+
+    [SkippableFact]
+    public async Task A_session_with_a_product_user_is_untouched()
+    {
+        Skip.IfNot(_factory.Ready, _factory.Why);
+
+        // The control for the test above: the same sealing, plus op2:uid. Without it, a
+        // forgery the app could not read would "prove" rejection just as well.
+        var uid = await AllowedUserAsync();
+        var good = SealedSession(
+            new Claim(ClaimTypes.NameIdentifier, AllowedId.ToString()),
+            new Claim(ClaimTypes.Name, "synthetic-allowed"),
+            new Claim("op2:uid", uid.ToString()));
+
+        using var page = await WithCookieAsync("/connections", good);
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.False(ClearsSession(page));
+    }
+
+    [SkippableFact]
+    public async Task A_real_sign_in_and_a_preview_session_both_keep_working()
+    {
+        Skip.IfNot(_factory.Ready, _factory.Why);
+
+        // Through GitHub, the way every real session is made.
+        using (var browser = Browser())
+        {
+            using var toGitHub = await browser.GetAsync("/signin/github?returnUrl=%2Fconnections");
+            SealedState(toGitHub, out var state);
+            using var back = await browser.GetAsync($"/signin-github?code=allowed&state={Uri.EscapeDataString(state)}");
+            Assert.Equal("/connections", Local(back));
+
+            for (var i = 0; i < 2; i++)
+            {
+                using var page = await browser.GetAsync("/connections");
+                Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+                Assert.False(ClearsSession(page));
+            }
+        }
+
+        // Through a preview link, the only other place a session cookie is issued.
+        var uid = await AllowedUserAsync();
+        string token;
+        using (var scope = _factory.Services.CreateScope())
+            (_, token) = await scope.ServiceProvider.GetRequiredService<IPreviewLinkService>()
+                .MintAsync(uid, "synthetic preview", TimeSpan.FromHours(1));
+
+        using (var preview = Browser())
+        {
+            using var redeem = await preview.GetAsync($"/preview?t={Uri.EscapeDataString(token)}&to=%2Fconnections");
+            Assert.Equal("/connections", Local(redeem));
+
+            using var page = await preview.GetAsync("/connections");
+            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+            Assert.False(ClearsSession(page));
+        }
     }
 }

@@ -261,6 +261,19 @@ var auth = builder.Services
         o.AccessDeniedPath = "/denied";
         o.ExpireTimeSpan = TimeSpan.FromDays(7);
         o.SlidingExpiration = true;
+
+        // Every legitimate session carries op2:uid: GitHub sign-in adds it only after the
+        // allowlist passes, and a preview link mints it from the link's owner. A cookie
+        // without it was issued to an account the allowlist refused, back when that
+        // refusal was ignored (OP2-348) — and with sliding renewal it would have lived on
+        // indefinitely. Refused on every request, and cleared so it is not presented again.
+        o.Events.OnValidatePrincipal = async ctx =>
+        {
+            if (ctx.Principal?.FindFirst("op2:uid") is not null) return;
+
+            ctx.RejectPrincipal();
+            await ctx.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        };
     });
 
 if (gh.IsConfigured)
