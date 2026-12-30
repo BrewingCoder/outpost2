@@ -79,8 +79,33 @@ public sealed partial class YouTrackService
     {
         using var resp = await http.GetAsync(url, ct);
         await EnsureOkAsync(http, resp, what, ct);
-        return await resp.Content.ReadFromJsonAsync<T>(ct);
+        return await ReadOkJsonAsync<T>(resp, what, ct);
     }
+
+    /// <summary>
+    /// The body of a successful answer as <typeparamref name="T"/>, or
+    /// <see cref="Unreadable"/> when it is not JSON of that shape.
+    /// <para>
+    /// A 200 is not proof of a YouTrack answer: a connection whose address points at the web
+    /// app rather than the API, a sign-in page, or a proxy's challenge all answer 200 with
+    /// HTML. Unguarded, that surfaced as a <see cref="JsonException"/> no tool catches, and the
+    /// model was back to "An error occurred invoking …" (PR #25 review).
+    /// </para>
+    /// </summary>
+    private static async Task<T?> ReadOkJsonAsync<T>(HttpResponseMessage resp, string what, CancellationToken ct)
+    {
+        try { return await resp.Content.ReadFromJsonAsync<T>(ct); }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException) { throw Unreadable(what); }
+    }
+
+    /// <summary>
+    /// A successful status with a body that is not the data asked for. Nothing of the body is
+    /// repeated: it is most likely an HTML page, and nobody's words worth quoting.
+    /// </summary>
+    internal static InvalidOperationException Unreadable(string what) => new(
+        $"YouTrack answered {what} with HTTP 200 but not with the data asked for (the reply was not YouTrack's JSON). "
+        + "The connection's address may point somewhere other than YouTrack's API, or a sign-in or proxy page "
+        + "answered in its place; the connection may need to be checked or added again.");
 
     /// <summary>
     /// YouTrack's own words for an error, or null when there are none worth quoting.

@@ -103,9 +103,16 @@ public sealed partial class YouTrackService
         await EnsureOkAsync(http, resp, $"the request for {project.ShortName}'s field definitions", ct);
 
         // Parsed by hand: "$type" is a metadata name to System.Text.Json, and the shapes vary
-        // by field type anyway.
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-        if (doc.RootElement.ValueKind != JsonValueKind.Array) return [];
+        // by field type anyway. Anything but a JSON array is not a field list — an HTML page
+        // served with 200, most likely — and is refused in words rather than thrown as a
+        // JsonException no tool catches, or read as "this project has no fields".
+        var what = $"the request for {project.ShortName}'s field definitions";
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)); }
+        catch (JsonException) { throw Unreadable(what); }
+
+        using var _ = doc;
+        if (doc.RootElement.ValueKind != JsonValueKind.Array) throw Unreadable(what);
 
         var fields = new List<ProjectField>();
         foreach (var e in doc.RootElement.EnumerateArray())
@@ -119,6 +126,11 @@ public sealed partial class YouTrackService
     {
         try { return await LoadFieldsAsync(http, project, ct); }
         catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or JsonException) { return null; }
+
+        // HttpClient's own timeout arrives as a TaskCanceledException. Letting it escape here
+        // would lose YouTrack's reason for the refusal being explained, which is the thing the
+        // caller actually needs; only the caller's own cancellation is passed on.
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
     }
 
     private static ProjectField? ParseField(JsonElement e)

@@ -205,7 +205,7 @@ public sealed partial class YouTrackService(
         if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
         await EnsureOkAsync(http, resp, $"the request for {issueKey}", ct);
 
-        var i = await resp.Content.ReadFromJsonAsync<YtIssue>(ct);
+        var i = await ReadOkJsonAsync<YtIssue>(resp, $"the request for {issueKey}", ct);
         if (i is null) return null;
 
         var s = Map(i);
@@ -265,7 +265,7 @@ public sealed partial class YouTrackService(
         if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
         await EnsureOkAsync(http, resp, $"the request for {issueKey}'s attachments", ct);
 
-        var i = await resp.Content.ReadFromJsonAsync<YtIssue>(ct);
+        var i = await ReadOkJsonAsync<YtIssue>(resp, $"the request for {issueKey}'s attachments", ct);
         return i is null ? null : NumberAttachments(i.Attachments, i.Comments);
     }
 
@@ -380,7 +380,7 @@ public sealed partial class YouTrackService(
         if (meta.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
         await EnsureOkAsync(http, meta, $"the request for {issueKey}'s attachments", ct);
 
-        var issue = await meta.Content.ReadFromJsonAsync<YtIssue>(ct);
+        var issue = await ReadOkJsonAsync<YtIssue>(meta, $"the request for {issueKey}'s attachments", ct);
         var a = (issue?.Attachments ?? [])
             .Concat((issue?.Comments ?? []).SelectMany(x => x.Attachments ?? []))
             .FirstOrDefault(x => string.Equals(x.Id, attachmentId, StringComparison.Ordinal) && x.Removed != true);
@@ -563,7 +563,19 @@ public sealed partial class YouTrackService(
             throw await RefusedAsync(http, resp, "the new issue", ct, detail);
         }
 
-        var created = await resp.Content.ReadFromJsonAsync<YtIssue>(ct);
+        // Accepted, so the issue almost certainly exists: an unreadable answer must not read as
+        // a failure, or the obvious next step — trying again — makes a second one.
+        YtIssue? created;
+        try { created = await resp.Content.ReadFromJsonAsync<YtIssue>(ct); }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            log.LogWarning("YouTrack accepted a new issue in {Project} via {Label} with an unreadable answer.",
+                project.ShortName, c.Label);
+            throw new InvalidOperationException(
+                $"YouTrack accepted the new issue in {project.ShortName} (HTTP {(int)resp.StatusCode}) but its answer "
+                + "could not be read, so the issue's key is not known. It was probably created: check search_issues "
+                + "before trying again.");
+        }
 
         log.LogInformation("Created {Key} in {Project} via {Label}.", created?.IdReadable, project.ShortName, c.Label);
         return created?.IdReadable ?? "(unknown)";
@@ -611,9 +623,18 @@ public sealed partial class YouTrackService(
 
         await EnsureOkAsync(http, resp, "the new project", ct);
 
-        var p = await resp.Content.ReadFromJsonAsync<YtProject>(ct);
-        log.LogInformation("Created project {Short} ({Name}) via {Label}.", p?.ShortName, p?.Name, c.Label);
-        return new ProjectSummary(p!.Id, p.ShortName ?? shortName, p.Name ?? name);
+        YtProject? p;
+        try { p = await resp.Content.ReadFromJsonAsync<YtProject>(ct); }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException) { p = null; }
+
+        // Accepted either way; an unreadable answer only costs the details, not the project.
+        if (p is null)
+            throw new InvalidOperationException(
+                $"YouTrack accepted the new project {shortName} but its answer could not be read. It was probably "
+                + "created: check list_projects before trying again.");
+
+        log.LogInformation("Created project {Short} ({Name}) via {Label}.", p.ShortName, p.Name, c.Label);
+        return new ProjectSummary(p.Id, p.ShortName ?? shortName, p.Name ?? name);
     }
 
     private static IssueSummary Map(YtIssue i)

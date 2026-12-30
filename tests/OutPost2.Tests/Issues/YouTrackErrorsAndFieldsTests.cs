@@ -332,6 +332,101 @@ public sealed class YouTrackErrorsAndFieldsTests
         Assert.DoesNotContain(http.Requests, r => r.Method == HttpMethod.Post);
     }
 
+    // ── a 200 that is not YouTrack (PR #25 review) ──────────────────────────
+
+    private const string SignInPage = "<!DOCTYPE html><html><body><form>Sign in to continue</form><script>x()</script></body></html>";
+
+    [Fact]
+    public async Task A_field_list_answered_with_an_HTML_page_is_refused_in_words()
+    {
+        var (tools, http) = Tools(r => r.Path.EndsWith("/customFields") ? Text(SignInPage, HttpStatusCode.OK) : null);
+
+        var listed = await tools.ListProjects(project: "SYN");
+        var created = await tools.CreateIssue("SYN", "x", fields: new() { ["Type"] = "Task" });
+
+        foreach (var said in (string[])[listed, created])
+        {
+            Assert.StartsWith("YouTrack answered the request for SYN's field definitions with HTTP 200 but not with the data asked for", said);
+            Assert.DoesNotContain("Sign in", said);
+            Assert.DoesNotContain("<", said);
+            Assert.DoesNotContain("An error occurred", said);
+        }
+        Assert.Empty(http.Creates);
+    }
+
+    [Fact]
+    public async Task A_field_list_that_is_JSON_but_not_a_list_is_not_read_as_no_fields()
+    {
+        var (tools, http) = Tools(r => r.Path.EndsWith("/customFields") ? Json("""{"status":"ok"}""") : null);
+
+        var said = await tools.CreateIssue("SYN", "x", fields: new() { ["Type"] = "Task" });
+
+        Assert.StartsWith("YouTrack answered the request for SYN's field definitions with HTTP 200 but not with the data asked for", said);
+        Assert.DoesNotContain("has no field called", said);
+        Assert.Empty(http.Creates);
+    }
+
+    [Fact]
+    public async Task A_search_answered_with_an_HTML_page_is_refused_in_words()
+    {
+        var (tools, _) = Tools(r => r.Path == "/api/issues" && r.Method == HttpMethod.Get ? Text(SignInPage, HttpStatusCode.OK) : null);
+
+        var said = await tools.SearchIssues("project: SYN");
+
+        Assert.StartsWith("YouTrack answered the search with HTTP 200 but not with the data asked for", said);
+        Assert.DoesNotContain("Sign in", said);
+    }
+
+    [Fact]
+    public async Task A_create_accepted_with_an_unreadable_answer_says_it_was_probably_created()
+    {
+        var (tools, http) = Tools(r => r.Method == HttpMethod.Post && r.Path == "/api/issues" ? Text(SignInPage, HttpStatusCode.OK) : null);
+
+        var said = await tools.CreateIssue("SYN", "x");
+
+        Assert.Equal("YouTrack accepted the new issue in SYN (HTTP 200) but its answer could not be read, so the issue's "
+                     + "key is not known. It was probably created: check search_issues before trying again.", said);
+        Assert.Single(http.Creates);
+    }
+
+    [Fact]
+    public async Task A_timeout_reading_the_fields_after_a_refusal_keeps_YouTracks_reason()
+    {
+        var (tools, http) = Tools(r => r switch
+        {
+            { Method.Method: "POST", Path: "/api/issues" } =>
+                Json("""{"error":"bad_request","error_description":"Subsystem is required"}""", HttpStatusCode.BadRequest),
+            _ when r.Path.EndsWith("/customFields") =>
+                throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout",
+                    new TimeoutException()),
+            _ => null,
+        });
+
+        var said = await tools.CreateIssue("SYN", "x");
+
+        Assert.Equal("YouTrack refused the new issue (HTTP 400). YouTrack said: \"Subsystem is required\".", said);
+        Assert.True(http.AskedForFields);
+    }
+
+    [Fact]
+    public async Task The_callers_own_cancellation_is_not_swallowed()
+    {
+        using var cts = new CancellationTokenSource();
+        var (tools, _) = Tools(r =>
+        {
+            if (r.Method == HttpMethod.Post && r.Path == "/api/issues")
+                return Json("""{"error":"bad_request","error_description":"Subsystem is required"}""", HttpStatusCode.BadRequest);
+            if (r.Path.EndsWith("/customFields"))
+            {
+                cts.Cancel();
+                throw new TaskCanceledException("caller cancelled", null, cts.Token);
+            }
+            return null;
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tools.CreateIssue("SYN", "x", ct: cts.Token));
+    }
+
     // ── OP2-344: fields at creation ─────────────────────────────────────────
 
     [Fact]
