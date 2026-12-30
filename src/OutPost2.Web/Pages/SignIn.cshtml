@@ -16,8 +16,12 @@
     <div class="op-note op-note--info" data-signed-out>
         @Icons.Lock()
         <span>
-            You're signed out of Outpost. GitHub keeps its own session, so if you're still
-            signed in there, Continue with GitHub brings you straight back in.
+            You're signed out of Outpost.
+            @if (Model.Configured)
+            {
+                <text>GitHub keeps its own session, so if you're still signed in there,
+                Continue with GitHub brings you straight back in.</text>
+            }
         </span>
     </div>
 }
