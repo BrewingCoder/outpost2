@@ -13,7 +13,7 @@
 
 @if (Model.Configured)
 {
-    <a class="op-btn op-btn--gh" href="/signin/github">@Icons.GitHub() Continue with GitHub</a>
+    <a class="op-btn op-btn--gh" href="@Model.GitHubHref">@Icons.GitHub() Continue with GitHub</a>
 }
 else
 {

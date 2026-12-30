@@ -319,9 +319,17 @@ if (gh.IsConfigured)
         o.Events.OnRemoteFailure = ctx =>
         {
             var denied = ctx.HttpContext.Items["op2:denied-login"] as string;
-            ctx.Response.Redirect(denied is null
-                ? "/denied"
-                : "/denied?login=" + Uri.EscapeDataString(denied));
+
+            // Where the refused attempt was headed, so "sign in with a different account"
+            // can still finish the consent flow it interrupted (OP2-343). It came out of
+            // our own protected state, but is sanitised again: the denied page turns it
+            // into a link, and that must never be able to point off this host.
+            var query = new List<string>();
+            if (denied is not null) query.Add("login=" + Uri.EscapeDataString(denied));
+            var back = LocalReturnUrl.AsQuery(ctx.Properties?.RedirectUri);
+            if (back.Length > 0) query.Add(back);
+
+            ctx.Response.Redirect(query.Count == 0 ? "/denied" : "/denied?" + string.Join('&', query));
             ctx.HandleResponse();
             return Task.CompletedTask;
         };
@@ -428,10 +436,15 @@ app.MapWhen(c => c.Request.Path.StartsWithSegments("/mcp"),
         branch.UseEndpoints(e => e.MapMcp("/mcp"));
     });
 
-app.MapGet("/signin/github", (GitHubOptions o) =>
+// returnUrl is where the visitor was headed when sign-in interrupted them — the OAuth
+// consent screen, most importantly (OP2-343). It rides in the challenge's properties,
+// which GitHub's state parameter carries out and back, so the callback lands there.
+// Validated HERE rather than on the page that links to it: anyone can call this directly,
+// and an unchecked value would turn sign-in into an open redirect.
+app.MapGet("/signin/github", (GitHubOptions o, string? returnUrl) =>
     o.IsConfigured
         ? Results.Challenge(
-            new() { RedirectUri = "/" },
+            new() { RedirectUri = LocalReturnUrl.Sanitize(returnUrl) },
             [GitHubAuthenticationDefaults.AuthenticationScheme])
         : Results.Redirect("/denied?reason=unconfigured"));
 
