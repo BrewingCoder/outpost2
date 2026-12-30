@@ -61,23 +61,31 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
 
         public int CountFor(string host) => Seen.Count(s => s.Host == host);
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        /// <summary>The bodies of issues created, in order (OP2-344).</summary>
+        public ConcurrentQueue<string> Created { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var uri = request.RequestUri!;
             Seen.Enqueue((uri.Host, request.Method.Method, uri.AbsolutePath));
 
+            if (uri.AbsolutePath == "/api/issues" && request.Method == HttpMethod.Post && request.Content is not null)
+                Created.Enqueue(await request.Content.ReadAsStringAsync(ct));
+
             var body = uri.AbsolutePath switch
             {
                 "/api/admin/projects" => """[{"id":"0-1","name":"Synthetic project","shortName":"SYN"}]""",
+                "/api/admin/projects/0-1/customFields" =>
+                    """[{"$type":"EnumProjectCustomField","canBeEmpty":false,"defaultValues":[],"field":{"name":"Type","fieldType":{"id":"enum[1]","isMultiValue":false}},"bundle":{"values":[{"name":"Task","archived":false}]}}]""",
                 "/api/issues" when request.Method == HttpMethod.Post => """{"idReadable":"SYN-1"}""",
                 "/api/issues" => "[]",
                 _ => "{}",
             };
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
-            });
+            };
         }
     }
 
@@ -389,6 +397,9 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
             await SendAsync("notifications/initialized", null, notification: true);
         }
 
+        /// <summary>The tool list, as a client sees it.</summary>
+        public async Task<JsonElement> ToolsAsync() => (await SendAsync("tools/list", new { }))!.Value.GetProperty("result");
+
         /// <summary>The text a tool answered with, or the error it raised — either way, what the model would read.</summary>
         public async Task<string> CallAsync(string tool, object? args = null)
         {
@@ -476,6 +487,34 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
         Assert.Contains("Created SYN-1 on home",
             await mcp.CallAsync("create_issue", new { project = "SYN", summary = "x", connection = "home" }));
         Assert.True(_factory.YouTrack.CountFor("home.yt.example.test") > 0);
+    }
+
+    /// <summary>
+    /// create_issue's fields (OP2-344) through the real MCP pipeline: the schema a client is
+    /// shown says it is a map of strings, and a map sent as JSON arrives as typed custom fields.
+    /// </summary>
+    [SkippableFact]
+    public async Task Create_issue_takes_fields_as_a_JSON_object_over_MCP()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (access, _, _) = await ConsentAsync("home");
+        using var mcp = await McpAsync(access);
+
+        var tool = (await mcp.ToolsAsync()).GetProperty("tools").EnumerateArray()
+            .Single(t => t.GetProperty("name").GetString() == "create_issue");
+        var fields = tool.GetProperty("inputSchema").GetProperty("properties").GetProperty("fields");
+        Assert.Contains("object", fields.GetProperty("type").ToString());
+        Assert.Contains("string", fields.GetProperty("additionalProperties").GetProperty("type").ToString());
+
+        var said = await mcp.CallAsync("create_issue",
+            new { project = "SYN", summary = "x", connection = "home", fields = new Dictionary<string, string> { ["type"] = "task" } });
+
+        Assert.Equal("Created SYN-1 on home.", said);
+        var sent = JsonDocument.Parse(_factory.YouTrack.Created.Last()).RootElement;
+        var field = Assert.Single(sent.GetProperty("customFields").EnumerateArray());
+        Assert.Equal("SingleEnumIssueCustomField", field.GetProperty("$type").GetString());
+        Assert.Equal("Task", field.GetProperty("value").GetProperty("name").GetString());
     }
 
     [SkippableFact]

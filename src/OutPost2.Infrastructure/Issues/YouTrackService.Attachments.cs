@@ -118,7 +118,7 @@ public sealed partial class YouTrackService
                 return Refuse($"This connection is not allowed to read {issueKey} on {c.Label}.");
             if (!issueResp.IsSuccessStatusCode)
                 return Refuse($"YouTrack answered HTTP {(int)issueResp.StatusCode} when looking up {issueKey}"
-                              + $"{Said(await ErrorTextAsync(issueResp, ct))}. Nothing was attached.");
+                              + $"{Said(await ErrorTextAsync(issueResp, ct, http))}. Nothing was attached.");
 
             issue = await ReadJsonAsync<YtAttachIssue>(issueResp, ct);
         }
@@ -262,7 +262,7 @@ public sealed partial class YouTrackService
                 }
                 else
                 {
-                    var text = await ErrorTextAsync(resp, ct);
+                    var text = await ErrorTextAsync(resp, ct, http);
                     var (why, stop) = Refusal(resp.StatusCode, text, f, limit);
                     return Done(AttachmentOutcome.Refused, null, why, stop);
                 }
@@ -510,7 +510,7 @@ public sealed partial class YouTrackService
                     var why = resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
                         ? "YouTrack says this connection is not allowed to comment on the issue"
                         : $"YouTrack would not add the comment: HTTP {(int)resp.StatusCode}"
-                          + Said(await ErrorTextAsync(resp, ct));
+                          + Said(await ErrorTextAsync(resp, ct, http));
                     return new CommentResult(null, why + ". Nothing was attached.");
                 }
 
@@ -601,32 +601,6 @@ public sealed partial class YouTrackService
         catch (JsonException) { return null; }
         catch (NotSupportedException) { return null; }   // not JSON at all
     }
-
-    /// <summary>YouTrack's own words for an error, shortened; the tool fences or scrubs them.</summary>
-    private static async Task<string?> ErrorTextAsync(HttpResponseMessage resp, CancellationToken ct)
-    {
-        string body;
-        try { body = await resp.Content.ReadAsStringAsync(ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
-        if (string.IsNullOrWhiteSpace(body)) return null;
-
-        try
-        {
-            using var doc = JsonDocument.Parse(body);
-            foreach (var name in (string[])["error_description", "error", "message"])
-                if (doc.RootElement.ValueKind == JsonValueKind.Object
-                    && doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
-                    && !string.IsNullOrWhiteSpace(v.GetString()))
-                    return Short(v.GetString()!);
-        }
-        catch (JsonException) { /* an HTML error page from a proxy, most likely */ }
-
-        // Not JSON: a proxy's HTML page says nothing useful, and quoting it is noise.
-        return body.TrimStart().StartsWith('<') ? null : Short(body);
-    }
-
-    private static string Short(string s) => s.Length <= 200 ? s.Trim() : s[..200].Trim() + "…";
-    private static string Said(string? text) => string.IsNullOrWhiteSpace(text) ? "" : $" (\"{text}\")";
 
     private static StoredAttachment Stored(YtUploadedAttachment a) => new(a.Id!, a.Name ?? "", a.Size ?? 0);
 
