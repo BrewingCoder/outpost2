@@ -367,12 +367,68 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
         Skip.IfNot(_factory.Ready, _factory.Why);
         using var browser = Browser();
 
-        // The other way into sign-in: an [Authorize] page, which goes straight to GitHub
-        // (GitHub is the default challenge scheme) rather than via /signin. The handler
-        // fills in the current address itself; this holds that line.
+        // The other way into sign-in: an [Authorize] page. It goes to /signin, NOT straight
+        // to GitHub (OP2-354): the cookie scheme is the default challenge, and it fills in
+        // the current address as ReturnUrl itself.
         const string page = "/connections?tab=synthetic";
         using var resp = await browser.GetAsync(page);
-        Assert.Equal(page, SealedState(resp, out _).RedirectUri);
+        var signIn = Local(resp);
+        Assert.StartsWith("/signin?", signIn);
+        Assert.Equal(page, HttpUtility.ParseQueryString(new Uri("https://localhost" + signIn).Query)["ReturnUrl"]);
+
+        // ...and the button carries it into the GitHub state, as for the consent flow.
+        using var form = await browser.GetAsync(signIn);
+        var button = WebUtility.HtmlDecode(GitHubButton.Match(await form.Content.ReadAsStringAsync()).Groups[1].Value);
+        using var toGitHub = await browser.GetAsync(button);
+        Assert.Equal(page, SealedState(toGitHub, out _).RedirectUri);
+    }
+
+    [SkippableFact]
+    public async Task Signing_out_stays_signed_out()
+    {
+        Skip.IfNot(_factory.Ready, _factory.Why);
+        using var browser = Browser();
+
+        // Signed in through GitHub, the real way.
+        using (var toGitHub = await browser.GetAsync("/signin/github?returnUrl=%2Fconnections"))
+        {
+            SealedState(toGitHub, out var state);
+            using var back = await browser.GetAsync($"/signin-github?code=allowed&state={Uri.EscapeDataString(state)}");
+            Assert.Equal("/connections", Local(back));
+        }
+        using (var page = await browser.GetAsync("/"))
+            Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+
+        // Sign out lands on the anonymous sign-in page and clears the cookie.
+        using var signOut = await browser.PostAsync("/signout", content: null);
+        Assert.Equal("/signin?signedOut=1", Local(signOut));
+        Assert.True(ClearsSession(signOut), "sign-out did not clear the session cookie");
+
+        using var landing = await browser.GetAsync("/signin?signedOut=1");
+        Assert.Equal(HttpStatusCode.OK, landing.StatusCode);
+        Assert.Contains("data-signed-out", await landing.Content.ReadAsStringAsync());
+
+        // The bug: "/" challenged GitHub directly, which with a live GitHub session bounced
+        // straight back and signed the user in again. Now it asks, on our own page.
+        using var home = await browser.GetAsync("/");
+        var where = Local(home);
+        Assert.StartsWith("/signin?", where);
+        Assert.Equal("/", HttpUtility.ParseQueryString(new Uri("https://localhost" + where).Query)["ReturnUrl"]);
+    }
+
+    [SkippableFact]
+    public async Task The_signed_out_note_is_not_shown_to_a_signed_in_user()
+    {
+        Skip.IfNot(_factory.Ready, _factory.Why);
+        var uid = await AllowedUserAsync();
+        var good = SealedSession(
+            new Claim(ClaimTypes.NameIdentifier, AllowedId.ToString()),
+            new Claim(ClaimTypes.Name, "synthetic-allowed"),
+            new Claim("op2:uid", uid.ToString()));
+
+        using var page = await WithCookieAsync("/signin?signedOut=1", good);
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.DoesNotContain("data-signed-out", await page.Content.ReadAsStringAsync());
     }
 
     // ── open redirects ──────────────────────────────────────────────────────────
@@ -494,8 +550,7 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
 
         // ...and a signed-in page challenges it instead of 500ing on the missing claim.
         using var page = await WithCookieAsync("/connections", stale);
-        Assert.Equal(HttpStatusCode.Redirect, page.StatusCode);
-        Assert.Equal("github.com", page.Headers.Location!.Host);
+        Assert.StartsWith("/signin?", Local(page));
         Assert.True(ClearsSession(page), "the stale session cookie was not cleared");
     }
 
