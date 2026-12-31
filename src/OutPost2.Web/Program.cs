@@ -38,6 +38,11 @@ var gh = builder.Configuration.GetSection(GitHubOptions.SectionName).Get<GitHubO
          ?? new GitHubOptions();
 builder.Services.AddSingleton(gh);
 
+// One parsed allowlist for sign-in and for every later use of a credential (OP2-326).
+var allowlist = new GitHubAllowlist(gh.ParseAllowedUserIds());
+builder.Services.AddSingleton(allowlist);
+builder.Services.AddScoped<UserAccess>();
+
 builder.Services.AddDbContext<OutPostDbContext>(o =>
     o.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 builder.Services.AddScoped<IUserStore, UserStore>();
@@ -275,9 +280,18 @@ var auth = builder.Services
         // without it was issued to an account the allowlist refused, back when that
         // refusal was ignored (OP2-348) — and with sliding renewal it would have lived on
         // indefinitely. Refused on every request, and cleared so it is not presented again.
+        //
+        // And the user it names must still be on the allowlist (OP2-326). Sign-in used to be
+        // the only check, so removing someone left their session sliding on for as long as
+        // they kept using it. A preview session carries its owner's op2:uid, so this covers
+        // it too. Rejected, the request continues signed out: a page challenges to /signin,
+        // which is anonymous, and signing in again is refused there — no loop.
         o.Events.OnValidatePrincipal = async ctx =>
         {
-            if (ctx.Principal?.FindFirst("op2:uid") is not null) return;
+            if (Guid.TryParse(ctx.Principal?.FindFirst("op2:uid")?.Value, out var userId)
+                && await ctx.HttpContext.RequestServices.GetRequiredService<UserAccess>()
+                    .AllowsAsync(userId, ctx.HttpContext.RequestAborted))
+                return;
 
             ctx.RejectPrincipal();
             await ctx.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
@@ -286,8 +300,6 @@ var auth = builder.Services
 
 if (gh.IsConfigured)
 {
-    var allowed = gh.ParseAllowedUserIds();
-
     auth.AddGitHub(o =>
     {
         o.ClientId = gh.ClientId;
@@ -309,7 +321,7 @@ if (gh.IsConfigured)
             var idClaim = ctx.Identity?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
             var login = ctx.Identity?.FindFirst(ClaimTypes.Name)?.Value ?? "(unknown)";
 
-            if (!long.TryParse(idClaim, out var githubId) || !allowed.Contains(githubId))
+            if (!long.TryParse(idClaim, out var githubId) || !allowlist.Allows(githubId))
             {
                 ctx.HttpContext.RequestServices
                     .GetRequiredService<ILoggerFactory>()

@@ -195,6 +195,7 @@ public sealed class OAuthFlowTests : IClassFixture<FormBindingTests.Factory>, ID
     public async Task A_client_can_register_consent_redeem_and_then_call_mcp()
     {
         Skip.IfNot(_factory.Available, _factory.Why);
+        await _factory.EnsureStubUserAsync();
 
         // 1. Dynamic registration. Claude's connector has no pre-shared client id, so a
         //    server that cannot mint one on demand cannot be added at all.

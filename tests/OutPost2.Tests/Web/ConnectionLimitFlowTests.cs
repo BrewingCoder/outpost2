@@ -136,6 +136,8 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
             builder.UseSetting("OutPost2:PublicBaseUrl", "https://localhost");
             builder.UseSetting("OutPost2:GitHub:ClientId", "test-client");
             builder.UseSetting("OutPost2:GitHub:ClientSecret", "test-secret");
+            // The seeded user's GitHub id: tokens are checked against the allowlist on use (OP2-326).
+            builder.UseSetting("OutPost2:GitHub:AllowedUserIds", "990000323");
             builder.UseSetting("OutPost2:Entra:ClientId", "00000000-0000-0000-0000-000000000001");
             builder.UseSetting("OutPost2:Entra:ClientSecret", "test-secret");
             builder.UseSetting("OutPost2:Entra:RedirectUri", "https://localhost/signin-microsoft");

@@ -19,6 +19,11 @@ public sealed class GitHubOptions
     /// freed-up login can then be claimed by someone else. Keying authorisation on a mutable,
     /// re-claimable string is how an allowlist silently lets in a stranger.
     /// </para>
+    /// <para>
+    /// Read once at startup. Removing an id takes effect on the first request after the
+    /// restart, for everything the account already holds — session, Claude app tokens and
+    /// preview links — not only its next sign-in (OP2-326; see <see cref="UserAccess"/>).
+    /// </para>
     /// </summary>
     public string AllowedUserIds { get; set; } = "";
 

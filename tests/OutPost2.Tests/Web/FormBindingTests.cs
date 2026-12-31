@@ -37,6 +37,25 @@ public sealed class FormBindingTests : IClassFixture<FormBindingTests.Factory>, 
         public bool Available { get; private set; }
         public string Why { get; private set; } = "";
 
+        /// <summary>
+        /// The stub user's row, for a test that needs the user to exist. The consent post
+        /// asks the allowlist about the signed-in user before minting a code (OP2-326), and
+        /// a user with no row is on no allowlist.
+        /// </summary>
+        public async Task EnsureStubUserAsync()
+        {
+            using var scope = Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<OutPostDbContext>();
+            if (await db.Users.AnyAsync(u => u.Id == StubAuth.UserId)) return;
+
+            db.Users.Add(new OutPost2.Core.Users.User
+            {
+                Id = StubAuth.UserId, GitHubUserId = 4242, GitHubLogin = "tester",
+            });
+            try { await db.SaveChangesAsync(); }
+            catch (DbUpdateException) { /* another test seeded it first */ }
+        }
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             try
@@ -68,6 +87,9 @@ public sealed class FormBindingTests : IClassFixture<FormBindingTests.Factory>, 
 
             builder.UseSetting("OutPost2:GitHub:ClientId", "test-client");
             builder.UseSetting("OutPost2:GitHub:ClientSecret", "test-secret");
+            // The stub user's GitHub id. Every credential is checked against the allowlist
+            // on use (OP2-326), so a token minted for a user not on it is refused at /mcp.
+            builder.UseSetting("OutPost2:GitHub:AllowedUserIds", "4242");
             builder.UseSetting("OutPost2:Entra:ClientId", "00000000-0000-0000-0000-000000000001");
             builder.UseSetting("OutPost2:Entra:ClientSecret", "test-secret");
 
