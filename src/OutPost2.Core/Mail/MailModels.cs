@@ -72,6 +72,17 @@ public sealed record MailMessage
 
     /// <summary>True when Graph gave us uniqueBody, so the reply chain is genuinely absent.</summary>
     public required bool QuotedHistoryStripped { get; init; }
+
+    /// <summary>
+    /// How many characters of quoted history were dropped to produce <see cref="Body"/>.
+    /// Zero when nothing was dropped.
+    /// <para>
+    /// This exists so the gap is VISIBLE (OP2-303). Stripped history used to end a message
+    /// silently, which reads exactly like a message that genuinely had nothing more in it —
+    /// a caller could not tell "the forward was empty" from "the forward was discarded".
+    /// </para>
+    /// </summary>
+    public int StrippedHistoryChars { get; init; }
 }
 
 /// <summary>A mail folder, as a destination for filing.</summary>

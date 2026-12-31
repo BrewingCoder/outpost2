@@ -233,38 +233,9 @@ public sealed class IssueTools(
     private const int DescriptionWindow = 12_000;
     private const int CommentWindow = 2_000;
 
-    /// <summary>
-    /// Takes at most <paramref name="max"/> characters from <paramref name="from"/>, ending
-    /// on a boundary, and reports how many characters are left after it.
-    /// <para>
-    /// Cutting at a fixed offset lands mid-word and mid-sentence, and a half-sentence reads
-    /// as a whole one. Backing up to a paragraph, line or sentence end costs a few hundred
-    /// characters and makes the break visible as a break.
-    /// </para>
-    /// </summary>
-    private static (string Text, int Remaining) Window(string s, int from, int max)
-    {
-        from = Math.Clamp(from, 0, s.Length);
-        var rest = s[from..];
-        if (rest.Length <= max) return (rest, 0);
-
-        var slice = rest[..max];
-
-        // Only accept a boundary in the last quarter of the window; further back than that
-        // and honouring it would throw away more text than the tidier break is worth.
-        var floor = max * 3 / 4;
-        var cut = -1;
-        foreach (var sep in (string[])["\n\n", "\n", ". ", "? ", "! ", " "])
-        {
-            var at = slice.LastIndexOf(sep, StringComparison.Ordinal);
-            if (at <= floor) continue;
-            cut = at + (sep == " " ? 0 : sep.Length);
-            break;
-        }
-
-        var text = (cut > 0 ? slice[..cut] : slice).TrimEnd();
-        return (text, rest.Length - (cut > 0 ? cut : max));
-    }
+    /// <summary>See <see cref="TextWindow.Take"/>; read_mail pages its body the same way.</summary>
+    private static (string Text, int Remaining) Window(string s, int from, int max) =>
+        TextWindow.Take(s, from, max);
 
     public static string Describe(IssueDetail i, int descriptionFrom = 0)
     {

@@ -322,7 +322,8 @@ public sealed partial class GmailService(
 
     // ── reading ──────────────────────────────────────────────────────────────
 
-    public async Task<MailMessage?> ReadAsync(Connection connection, string messageId, CancellationToken ct = default)
+    public async Task<MailMessage?> ReadAsync(
+        Connection connection, string messageId, bool full = false, CancellationToken ct = default)
     {
         using var http = await ClientAsync(connection, ct);
         var m = await GetAsync<GMessage>(http, connection, $"messages/{Uri.EscapeDataString(messageId)}?format=full", ct);
@@ -331,9 +332,21 @@ public sealed partial class GmailService(
         var h = Headers(m.Payload);
         var (html, plain) = Bodies(m.Payload);
 
+        // A forward's original is carried in the quoted block, so stripping it throws away
+        // the only part that matters (OP2-303). Judged on the outermost subject prefix, so
+        // "RE: Fwd: x" - a reply to a forward - still strips.
+        var subject = Decode(h.GetValueOrDefault("subject")) ?? "";
+        var wantsEverything = full || MailSubject.IsForward(subject);
+
+        var whole = html is not null ? HtmlToText.Convert(html) : (plain ?? "");
+
         string text;
         bool stripped;
-        if (html is not null)
+        if (wantsEverything)
+        {
+            (text, stripped) = (whole, false);
+        }
+        else if (html is not null)
         {
             var (kept, cut) = StripHtmlQuote(html);
             (text, stripped) = (HtmlToText.Convert(kept), cut);
@@ -342,6 +355,10 @@ public sealed partial class GmailService(
         {
             (text, stripped) = StripPlainQuote(plain ?? "");
         }
+
+        var strippedChars = stripped
+            ? HtmlToText.MeaningfulExtra(HtmlToText.TrimSignature(whole), HtmlToText.TrimSignature(text))
+            : 0;
 
         return new MailMessage
         {
@@ -362,6 +379,7 @@ public sealed partial class GmailService(
             // this says whether the quoted history was actually found and removed. When it
             // was not, the body may carry the thread below it.
             QuotedHistoryStripped = stripped,
+            StrippedHistoryChars = strippedChars,
         };
     }
 
