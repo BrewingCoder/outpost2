@@ -191,6 +191,9 @@ if [ "$MODE" = render-only ]; then
   mkdir -p "$RENDER_OUT"
   RENDERED="$RENDER_OUT"
 else
+  # The rendered files are handed to kubectl on stdin, never by path: with
+  # MSYS_NO_PATHCONV set, a Windows kubectl.exe cannot resolve Git Bash's /tmp, and
+  # the first apply failed with "path does not exist" on the lab deploy.
   RENDERED="$(mktemp -d)"
   # The rendered files carry real addresses; do not leave them lying in /tmp.
   trap 'rm -rf "$RENDERED"' EXIT
@@ -239,7 +242,7 @@ else
 fi
 
 echo "==> namespace"
-kubectl apply -f "$RENDERED/00-namespace.yaml"
+kubectl apply -f - < "$RENDERED/00-namespace.yaml"
 
 # --- secrets -----------------------------------------------------------------
 echo "==> secrets"
@@ -263,8 +266,8 @@ kubectl -n "$NS" create configmap garage-config \
 
 # --- workloads ---------------------------------------------------------------
 echo "==> postgres + garage"
-kubectl apply -f "$RENDERED/10-postgres.yaml"
-kubectl apply -f "$RENDERED/20-garage.yaml"
+kubectl apply -f - < "$RENDERED/10-postgres.yaml"
+kubectl apply -f - < "$RENDERED/20-garage.yaml"
 kubectl -n "$NS" rollout status statefulset/postgres --timeout=300s
 kubectl -n "$NS" rollout status statefulset/garage   --timeout=300s
 
@@ -299,8 +302,8 @@ done
 garage bucket list
 
 echo "==> web ($TAG)"
-kubectl apply -f "$RENDERED/30-web.yaml"
-kubectl apply -f "$RENDERED/40-ingress.yaml"
+kubectl apply -f - < "$RENDERED/30-web.yaml"
+kubectl apply -f - < "$RENDERED/40-ingress.yaml"
 kubectl -n "$NS" rollout status deployment/outpost2-web --timeout=300s
 
 echo
