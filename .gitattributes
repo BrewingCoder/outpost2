@@ -1,0 +1,4 @@
+# Shell scripts run inside Linux containers; a CRLF checkout makes them fail with
+# "no such file or directory" on the shebang, which reads as a missing interpreter.
+*.sh text eol=lf
+*.hcl text eol=lf

@@ -129,12 +129,18 @@ cp .env.example .env     # Entra + GitHub OAuth credentials, tunnel token, publi
 docker compose up -d
 ```
 
+**Upgrading a stack that ran the old dev-mode Vault:** the service is now `vault`, not
+`vault-dev`, but it keeps the container name `op2-vault`, so remove the old containers
+first (`docker rm -f op2-vault op2-vault-init`) or `compose up` fails on the name clash. Its data was in memory and is already gone. The
+token variable is now `VAULT_TOKEN`; an old `.env` that still says `VAULT_DEV_TOKEN` falls
+back to the default.
+
 | Service | Local | Notes |
 |---|---|---|
 | web | http://localhost:5080 | |
 | postgres | localhost:5435 | 5432/5433 are taken by other things on the author's host |
 | garage (S3) | http://localhost:3900 | buckets `op2-staging`, `op2-attachments` |
-| vault (dev) | http://localhost:8200 | throwaway; mirrors `op2-transit/op2-kek` |
+| vault | http://localhost:8200 | persistent, auto-unsealed; `op2-transit/op2-kek` (loopback only) |
 
 A **self-hosted** GitHub Enterprise, Gitea, Forgejo or YouTrack behind a private certificate authority
 needs that CA named: mount the PEM into the container and set

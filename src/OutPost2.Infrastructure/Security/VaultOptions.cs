@@ -12,7 +12,7 @@ public sealed class VaultOptions
     /// <summary>
     /// Dev: <c>http://vault-dev:8200</c>.
     /// Integration: a private LAN Vault — never exposed publicly.
-    /// Production: <c>https://keyvault.keyvault.svc:8200</c>.
+    /// Production: the in-cluster or LAN address of an HA Vault, e.g. <c>https://vault.example.internal:8200</c>.
     /// </summary>
     public string Address { get; set; } = "http://vault-dev:8200";
 

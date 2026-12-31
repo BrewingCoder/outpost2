@@ -1,0 +1,81 @@
+# Garage — the S3-compatible store attachments stream through. Single node,
+# replication_factor 1, exactly as in dev: this holds staging buffers, not records
+# of account, and anything lost here is re-fetched from Graph.
+#
+# garage.toml is NOT duplicated here. apply.sh builds the ConfigMap from
+# docker/garage/garage.toml so the dev stack and the cluster cannot drift apart.
+#
+# There is no bootstrap Job. dxflrs/garage:v2.1.0 is built FROM scratch and has no
+# /bin/sh, so `entrypoint: ["/bin/sh", "/init.sh"]` - which is what the compose stack
+# still uses - cannot start at all. apply.sh drives the garage binary directly instead.
+apiVersion: v1
+kind: Service
+metadata:
+  name: garage
+  namespace: outpost2
+spec:
+  selector:
+    app: garage
+  ports:
+    - name: s3
+      port: 3900
+      targetPort: 3900
+    - name: rpc
+      port: 3901
+      targetPort: 3901
+    - name: admin
+      port: 3903
+      targetPort: 3903
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: garage
+  namespace: outpost2
+spec:
+  serviceName: garage
+  replicas: 1
+  selector:
+    matchLabels:
+      app: garage
+  template:
+    metadata:
+      labels:
+        app: garage
+    spec:
+      containers:
+        - name: garage
+          image: dxflrs/garage:v2.1.0
+          ports:
+            - containerPort: 3900
+            - containerPort: 3901
+            - containerPort: 3903
+          volumeMounts:
+            - name: config
+              mountPath: /etc/garage.toml
+              subPath: garage.toml
+            - name: meta
+              mountPath: /var/lib/garage/meta
+            - name: data
+              mountPath: /var/lib/garage/data
+      volumes:
+        - name: config
+          configMap:
+            name: garage-config
+  volumeClaimTemplates:
+    - metadata:
+        name: meta
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: __STORAGE_CLASS__
+        resources:
+          requests:
+            storage: 2Gi
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: __STORAGE_CLASS__
+        resources:
+          requests:
+            storage: 20Gi

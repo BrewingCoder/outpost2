@@ -1,0 +1,149 @@
+# OutPost2 web/MCP. One replica, Recreate: it migrates on boot (OutPost2__MigrateOnBoot),
+# and two instances racing EF migrations against one database is not worth the rolling
+# update. Restarts are a few seconds.
+#
+# __TAG__ is replaced by apply.sh with the git short SHA that was built and pushed, and
+# __REGISTRY__, __PUBLIC_HOST__ and __VAULT_ADDR__ with values from .env, so no lab
+# address is committed. __SECRET_CHECKSUM__ is a hash of the generated secrets: the env
+# comes from secretRefs, so without it a changed .env would never roll the pod.
+# A floating :latest would make "which commit is serving?" unanswerable, which is the
+# question every deploy investigation starts with.
+apiVersion: v1
+kind: Service
+metadata:
+  name: outpost2-web
+  namespace: outpost2
+spec:
+  selector:
+    app: outpost2-web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: outpost2-web
+  namespace: outpost2
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: outpost2-web
+  template:
+    metadata:
+      labels:
+        app: outpost2-web
+      annotations:
+        outpost2/secret-checksum: "__SECRET_CHECKSUM__"
+    spec:
+      containers:
+        - name: web
+          image: __REGISTRY__/outpost2-web:__TAG__
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ASPNETCORE_HTTP_PORTS
+              value: "8080"
+            # Production, not Development: this answers on a public hostname and the
+            # developer exception page leaks source paths and request headers (OP2-259).
+            - name: ASPNETCORE_ENVIRONMENT
+              value: "Production"
+            - name: OutPost2__MigrateOnBoot
+              value: "true"
+            # Stays the public hostname even while the ingress is only reachable on the
+            # LAN: it is the base for every OAuth redirect URI already registered with
+            # Entra, Google and GitHub. Changing it means re-registering all three.
+            - name: OutPost2__PublicBaseUrl
+              value: "https://__PUBLIC_HOST__"
+
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: outpost2-postgres
+                  key: password
+            - name: ConnectionStrings__Postgres
+              value: "Host=postgres;Port=5432;Database=outpost2;Username=outpost2;Password=$(PGPASSWORD)"
+
+            # The cluster Vault, over the cluster network — which is the whole reason
+            # this moved. Docker Desktop containers on the workstation cannot route to
+            # the LAN at all, so the same AppRole that works from the host could
+            # never be reached from the compose stack.
+            #
+            # AppRole rather than Kubernetes auth: the k8s auth role would store no
+            # secret at all and is strictly better, but creating one needs a Vault root
+            # token, which is escrowed off this machine. Tracked as follow-up.
+            - name: OutPost2__Vault__Address
+              value: "__VAULT_ADDR__"
+            - name: OutPost2__Vault__AuthMethod
+              value: "AppRole"
+            - name: OutPost2__Vault__CaCertPath
+              value: "/etc/ssl/op2/lab-ca.crt"
+            - name: OutPost2__Vault__TransitMount
+              value: "op2-transit"
+            - name: OutPost2__Vault__KeyName
+              value: "op2-kek"
+            - name: OutPost2__Vault__RoleId
+              valueFrom:
+                secretKeyRef:
+                  name: outpost2-vault
+                  key: role_id
+            - name: OutPost2__Vault__SecretId
+              valueFrom:
+                secretKeyRef:
+                  name: outpost2-vault
+                  key: secret_id
+
+            - name: OutPost2__Storage__ServiceUrl
+              value: "http://garage:3900"
+            - name: OutPost2__Storage__AccessKey
+              value: "GK0000000000000000000000d2"
+            - name: OutPost2__Storage__SecretKey
+              value: "00000000000000000000000000000000000000000000000000000000000000d2"
+            - name: OutPost2__Storage__StagingBucket
+              value: "op2-staging"
+            - name: OutPost2__Storage__Region
+              value: "garage"
+            - name: OutPost2__Storage__ForcePathStyle
+              value: "true"
+
+            - name: OutPost2__Entra__RedirectUri
+              value: "https://__PUBLIC_HOST__/signin-microsoft"
+            - name: OutPost2__Google__RedirectUri
+              value: "https://__PUBLIC_HOST__/signin-google"
+            - name: OutPost2__Feedback__Project
+              value: "OP2"
+          envFrom:
+            # Client ids and secrets for Entra/GitHub, and the feedback tracker token.
+            # Created by apply.sh from .env, which is gitignored: this repo is public.
+            - secretRef:
+                name: outpost2-app
+          volumeMounts:
+            - name: lab-ca
+              mountPath: /etc/ssl/op2
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 20
+      volumes:
+        - name: lab-ca
+          secret:
+            secretName: outpost2-vault
+            items:
+              - key: ca.crt
+                path: lab-ca.crt
