@@ -593,6 +593,7 @@ public sealed partial class YouTrackService(
     /// Applies a YouTrack command ("State Fixed", "for me", "Priority Critical").
     /// Commands rather than field writes because YouTrack's custom-field schemes vary per
     /// project; the command parser resolves names against whatever that project actually has.
+    /// A refusal of the command's content also names the field's allowed values (OP2-366).
     /// </summary>
     public async Task ApplyCommandAsync(Connection c, string issueKey, string command, CancellationToken ct = default)
     {
@@ -602,7 +603,18 @@ public sealed partial class YouTrackService(
             query = command,
             issues = new[] { new { idReadable = issueKey } },
         }, ct);
-        await EnsureOkAsync(http, resp, $"the command on {issueKey}", ct);
+        if (resp.IsSuccessStatusCode) return;
+
+        // Read once: the reason both goes into the message and decides which field to explain.
+        var what = $"the command on {issueKey}";
+        var reason = await ErrorTextAsync(resp, ct, http);
+        var help = IsContentRefusal(resp.StatusCode)
+            ? await CommandHelpAsync(http, issueKey, command, reason, ct)
+            : null;
+
+        log.LogWarning("YouTrack refused a command on {Key} via {Label}: HTTP {Status}.",
+            issueKey, c.Label, (int)resp.StatusCode);
+        throw new YouTrackRefusedException(what, (int)resp.StatusCode, reason, help);
     }
 
     public async Task<ProjectSummary> CreateProjectAsync(

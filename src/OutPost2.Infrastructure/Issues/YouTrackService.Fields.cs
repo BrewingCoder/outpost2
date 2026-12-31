@@ -6,7 +6,11 @@ using OutPost2.Core.Connections;
 namespace OutPost2.Infrastructure.Issues;
 
 /// <summary>One allowed value of a project field. <see cref="Alias"/> is a user's full name.</summary>
-public sealed record ProjectFieldValue(string Name, string? Alias = null);
+/// <param name="Resolved">
+/// For a State value: whether setting it resolves the issue — what a caller needs in order to
+/// close one (OP2-366). Null when it is not a state, or YouTrack did not say.
+/// </param>
+public sealed record ProjectFieldValue(string Name, string? Alias = null, bool? Resolved = null);
 
 /// <summary>
 /// One custom field as a project defines it (OP2-344): what kind it is, whether it can be
@@ -41,9 +45,29 @@ public sealed record ProjectField(
             "DateTime" => "a date and time, e.g. 2027-01-15T14:30Z",
             "Period" => "a duration, e.g. 2h 30m or 3d",
             "Unsupported" => "a value this server cannot set; set it with update_issue after creating the issue",
+            "State" when Values is { Count: > 0 } && Values.All(v => v.Resolved is not null) => States(Values),
             _ when Values is { Count: > 0 } => $"one of{many}: {YouTrackService.Cap(Values.Select(v => v.Name), YouTrackService.MaxListedValues)}",
             _ => $"a value from its list{many}",
         };
+    }
+
+    /// <summary>
+    /// A state field's values with the resolving ones apart (OP2-366): "close this" is the
+    /// usual reason to set a state, and a workflow's names alone do not say which ones close.
+    /// Each half is capped on its own, so a long list cannot push the resolving values out.
+    /// </summary>
+    private static string States(IReadOnlyList<ProjectFieldValue> values)
+    {
+        var open = values.Where(v => v.Resolved == false).Select(v => v.Name).ToList();
+        var resolved = values.Where(v => v.Resolved == true).Select(v => v.Name).ToList();
+
+        if (resolved.Count == 0)
+            return $"one of: {YouTrackService.Cap(open, YouTrackService.MaxListedValues)} "
+                   + "(none of these resolves the issue)";
+        if (open.Count == 0)
+            return $"one of: {YouTrackService.Cap(resolved, YouTrackService.MaxListedValues)} (all of these resolve the issue)";
+        return $"one of: {YouTrackService.Cap(open, YouTrackService.MaxListedValues)}; or, to resolve (close) the issue: "
+               + YouTrackService.Cap(resolved, YouTrackService.MaxListedValues);
     }
 }
 
@@ -75,7 +99,7 @@ public sealed partial class YouTrackService
     private const string ProjectFieldQuery =
         "fields=$type,canBeEmpty,emptyFieldText,field(name,fieldType(id,isMultiValue))," +
         "defaultValues(name,login)," +
-        "bundle(values(name,archived),aggregatedUsers(login,fullName,banned))&$top=200";
+        "bundle(values(name,archived,isResolved),aggregatedUsers(login,fullName,banned))&$top=200";
 
     public async Task<(ProjectSummary Project, IReadOnlyList<ProjectField> Fields)> GetProjectFieldsAsync(
         Connection c, string projectShortName, CancellationToken ct = default)
@@ -208,9 +232,9 @@ public sealed partial class YouTrackService
                 values = vals.EnumerateArray()
                     .Where(v => v.ValueKind == JsonValueKind.Object
                                 && !(v.TryGetProperty("archived", out var a) && a.ValueKind == JsonValueKind.True))
-                    .Select(v => Str(v, "name"))
-                    .Where(n => !string.IsNullOrWhiteSpace(n))
-                    .Select(n => new ProjectFieldValue(n!))
+                    .Select(v => (Name: Str(v, "name"), Resolved: kind == "State" ? Flag(v, "isResolved") : null))
+                    .Where(v => !string.IsNullOrWhiteSpace(v.Name))
+                    .Select(v => new ProjectFieldValue(v.Name!, Resolved: v.Resolved))
                     .ToList();
             }
         }
@@ -220,6 +244,9 @@ public sealed partial class YouTrackService
 
     private static string? Str(JsonElement o, string key) =>
         o.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static bool? Flag(JsonElement o, string key) =>
+        o.TryGetProperty(key, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
 
     /// <summary>
     /// The <c>customFields</c> array for the requested values, or an

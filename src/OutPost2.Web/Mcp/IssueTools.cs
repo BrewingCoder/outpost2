@@ -837,7 +837,7 @@ public sealed class IssueTools(
     }
 
     [McpServerTool(Name = "update_issue", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = true)]
-    [Description("Apply a YouTrack command to an issue, e.g. 'State Fixed', 'Priority Critical', 'for me'.")]
+    [Description("Apply a YouTrack command to an issue, e.g. 'State Fixed', 'Priority Critical', 'for me'. A refused value is answered with the field's allowed values; list_projects with the project shows them beforehand.")]
     public async Task<string> UpdateIssue(
         [Description("Issue key, e.g. OP2-14.")] string issueKey,
         [Description("YouTrack command, e.g. 'State Fixed'.")] string command,
