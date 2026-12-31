@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using OutPost2.Core.Auth;
 using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Data;
 
@@ -21,6 +22,10 @@ public sealed class OAuthServiceTests : IAsyncLifetime
     private OAuthService _oauth = null!;
     private readonly Guid _alice = Guid.CreateVersion7();
     private readonly Guid _bob = Guid.CreateVersion7();
+
+    // Connection ids. The limit holds ids, so no connection rows are needed to test it.
+    private readonly Guid _home = Guid.CreateVersion7();
+    private readonly Guid _work = Guid.CreateVersion7();
     private bool _ready;
     private string _why = "";
 
@@ -64,11 +69,12 @@ public sealed class OAuthServiceTests : IAsyncLifetime
         Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private async Task<(string ClientId, string Verifier, string Code)> SetupGrantAsync(
-        Guid user, params string[] scope)
+        Guid user, ConnectionLimit? limit = null)
     {
         var client = await _oauth.RegisterClientAsync("Test client", [Redirect]);
         var (verifier, challenge) = Pkce();
-        var code = await _oauth.IssueAuthCodeAsync(client.ClientId, user, Redirect, challenge, scope);
+        var code = await _oauth.IssueAuthCodeAsync(
+            client.ClientId, user, Redirect, challenge, limit ?? ConnectionLimit.All);
         return (client.ClientId, verifier, code);
     }
 
@@ -243,13 +249,14 @@ public sealed class OAuthServiceTests : IAsyncLifetime
     {
         Skip.IfNot(_ready, _why);
 
-        var (clientId, verifier, code) = await SetupGrantAsync(_alice);   // no scope
+        var (clientId, verifier, code) = await SetupGrantAsync(_alice, ConnectionLimit.All);
         var grant = await _oauth.RedeemCodeAsync(code, clientId, Redirect, verifier);
         var token = await _oauth.ValidateAsync(grant!.AccessToken);
 
-        Assert.True(token!.Allows("work"));
-        Assert.True(token.Allows("home"));
-        Assert.True(token.Allows("anything-added-later"));
+        Assert.False(token!.Limit().IsLimited);
+        Assert.True(token.Allows(_work));
+        Assert.True(token.Allows(_home));
+        Assert.True(token.Allows(Guid.CreateVersion7()));   // one added later
     }
 
     [SkippableFact]
@@ -258,13 +265,30 @@ public sealed class OAuthServiceTests : IAsyncLifetime
         Skip.IfNot(_ready, _why);
 
         // The honest answer to "do I want work mail reachable from my personal assistant".
-        var (clientId, verifier, code) = await SetupGrantAsync(_alice, "home");
+        var (clientId, verifier, code) = await SetupGrantAsync(_alice, ConnectionLimit.Only([_home]));
         var grant = await _oauth.RedeemCodeAsync(code, clientId, Redirect, verifier);
         var token = await _oauth.ValidateAsync(grant!.AccessToken);
 
-        Assert.True(token!.Allows("home"));
-        Assert.True(token.Allows("HOME"));       // label comparison is case-insensitive
-        Assert.False(token.Allows("work"));
+        Assert.True(token!.Allows(_home));
+        Assert.False(token.Allows(_work));
+        Assert.False(token.Allows(Guid.CreateVersion7()));   // one added later is NOT included
+    }
+
+    [SkippableFact]
+    public async Task A_limit_to_nothing_survives_the_round_trip_and_reaches_nothing()
+    {
+        Skip.IfNot(_ready, _why);
+
+        // What a limit becomes when every connection it named has gone (OP2-323). Stored
+        // as anything but the empty string, because empty means everything.
+        var (clientId, verifier, code) = await SetupGrantAsync(_alice, ConnectionLimit.Nothing);
+        var grant = await _oauth.RedeemCodeAsync(code, clientId, Redirect, verifier);
+        var token = await _oauth.ValidateAsync(grant!.AccessToken);
+
+        Assert.NotEqual("", token!.ConnectionScope);
+        Assert.True(token.Limit().IsLimited);
+        Assert.False(token.Allows(_home));
+        Assert.False(token.Allows(_work));
     }
 
     [SkippableFact]
@@ -274,13 +298,13 @@ public sealed class OAuthServiceTests : IAsyncLifetime
 
         // A scope that silently widened on renewal would be a privilege-escalation bug
         // nobody would notice until it mattered.
-        var (clientId, verifier, code) = await SetupGrantAsync(_alice, "home");
+        var (clientId, verifier, code) = await SetupGrantAsync(_alice, ConnectionLimit.Only([_home]));
         var first = await _oauth.RedeemCodeAsync(code, clientId, Redirect, verifier);
         var second = await _oauth.RefreshAsync(first!.RefreshToken, clientId);
 
         var token = await _oauth.ValidateAsync(second!.AccessToken);
-        Assert.False(token!.Allows("work"));
-        Assert.True(token.Allows("home"));
+        Assert.False(token!.Allows(_work));
+        Assert.True(token.Allows(_home));
     }
 
     [SkippableFact]

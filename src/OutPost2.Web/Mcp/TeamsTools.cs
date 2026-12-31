@@ -247,8 +247,19 @@ public sealed class TeamsTools(
     {
         // A handle first. It is unambiguous, it survives a chat being renamed, and trying
         // it costs nothing — a name will simply not resolve.
-        if (index.Resolve(UserId, said) is { } item)
+        var item = index.Resolve(UserId, said);
+
+        // The connection before the kind, which quotes the subject (OP2-323). A limited app
+        // holding a handle into a connection it may not use is answered as though it were
+        // no handle at all — here that means trying it as a name, as for any unknown word.
+        var byHandle = item is null ? null : await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
+        if (item is not null && byHandle is null && await Handles.IsLimitedAsync(connections, UserId, ct))
+            item = null;
+
+        if (item is not null)
         {
+            if (byHandle is null) return new Located(null, null, $"The {item.ConnectionLabel} connection has gone.");
+
             if (item.Kind is not ItemKind.Chat)
                 return new Located(null, null,
                     $"\"{item.Ref}\" is " + item.Kind switch
@@ -258,9 +269,6 @@ public sealed class TeamsTools(
                         _ => "an email",
                     }
                     + $" — {Untrusted.Scrub(item.Subject)}. That isn't a Teams chat.");
-
-            var byHandle = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
-            if (byHandle is null) return new Located(null, null, $"The {item.ConnectionLabel} connection has gone.");
 
             var cap = byHandle.Capabilities.FirstOrDefault(x => x.Name == capability);
             if (cap is null)

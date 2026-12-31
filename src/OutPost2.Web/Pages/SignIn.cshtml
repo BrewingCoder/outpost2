@@ -11,9 +11,24 @@
     <p class="op-lede">Outpost is invitation only. Your GitHub account has to be on the list.</p>
 </div>
 
+@if (Model.SignedOut)
+{
+    <div class="op-note op-note--info" data-signed-out>
+        @Icons.Lock()
+        <span>
+            You're signed out of Outpost.
+            @if (Model.Configured)
+            {
+                <text>GitHub keeps its own session, so if you're still signed in there,
+                Continue with GitHub brings you straight back in.</text>
+            }
+        </span>
+    </div>
+}
+
 @if (Model.Configured)
 {
-    <a class="op-btn op-btn--gh" href="/signin/github">@Icons.GitHub() Continue with GitHub</a>
+    <a class="op-btn op-btn--gh" href="@Model.GitHubHref">@Icons.GitHub() Continue with GitHub</a>
 }
 else
 {

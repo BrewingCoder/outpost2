@@ -28,7 +28,11 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<OutPost2.Web.Mcp.IItemIndex, OutPost2.Web.Mcp.ItemIndex>();
 builder.Services.AddSingleton<OutPost2.Web.Mcp.ISearchContinuations,
                               OutPost2.Web.Mcp.SearchContinuations>();
-builder.Services.AddMcpServer().WithHttpTransport().WithToolsFromAssembly();
+// Arguments in the wrong JSON shape (an object sent as JSON text, a number as text) are
+// repaired or refused by name before the SDK binds them, instead of failing as a generic
+// "An error occurred invoking ..." the caller cannot act on (OP2-357).
+builder.Services.AddMcpServer().WithHttpTransport().WithToolsFromAssembly()
+    .WithRequestFilters(f => f.AddCallToolFilter(OutPost2.Web.Mcp.ToolArgumentRepair.Filter));
 
 var gh = builder.Configuration.GetSection(GitHubOptions.SectionName).Get<GitHubOptions>()
          ?? new GitHubOptions();
@@ -76,9 +80,17 @@ builder.Services.AddDataProtection()
 // Serialised, because the DbContext behind it is scoped per request and several tools fan
 // out across mailboxes — which made six concurrent users of one context and turned a
 // database error into a confident "Nothing found" (OP2-239).
+//
+// Outermost, the Claude app's connection limit (OP2-323). Every tool, and every provider
+// service behind one, reaches connections through this one registration, so enforcing it
+// here covers all of them at once. It decides per call: a cookie page, a job or a ticket
+// redemption has no MCP token behind it and sees everything, exactly as before.
 builder.Services.AddScoped<ConnectionStore>();
+builder.Services.AddScoped<OutPost2.Core.Auth.IConnectionLimitSource, RequestConnectionLimit>();
 builder.Services.AddScoped<IConnectionStore>(sp =>
-    new SerialisedConnectionStore(sp.GetRequiredService<ConnectionStore>()));
+    new LimitedConnectionStore(
+        new SerialisedConnectionStore(sp.GetRequiredService<ConnectionStore>()),
+        sp.GetRequiredService<OutPost2.Core.Auth.IConnectionLimitSource>()));
 builder.Services.AddScoped<IPendingConnectionStore, PendingConnectionStore>();
 builder.Services.AddScoped<IMicrosoftConnectionService, MicrosoftConnectionService>();
 
@@ -164,6 +176,20 @@ builder.Services.AddHttpClient("telegram").ConfigureHttpClient(c => c.Timeout = 
 builder.Services.AddHttpClient("youtrack")
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(30))
     .ConfigurePrimaryHttpMessageHandler(TrustedRootHandler);
+// Issue attachments (OP2-307): never follows a redirect, so a YouTrack answer cannot send
+// this server — with the connection's token — to another host. Longer than the API client
+// because a file can be tens of megabytes.
+builder.Services.AddHttpClient(OutPost2.Infrastructure.Issues.YouTrackService.FilesClient)
+    .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromMinutes(2))
+    .ConfigurePrimaryHttpMessageHandler(sp =>
+    {
+        // Refuse to start rather than silently follow redirects if the handler type changes.
+        if (TrustedRootHandler(sp) is not HttpClientHandler handler)
+            throw new InvalidOperationException(
+                "The YouTrack file client needs an HttpClientHandler so redirects can be switched off.");
+        handler.AllowAutoRedirect = false;
+        return handler;
+    });
 builder.Services.AddHttpClient("github")
     .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(30))
     .ConfigurePrimaryHttpMessageHandler(TrustedRootHandler);
@@ -226,7 +252,11 @@ var auth = builder.Services
     .AddAuthentication(o =>
     {
         o.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        o.DefaultChallengeScheme = GitHubAuthenticationDefaults.AuthenticationScheme;
+        // The cookie scheme, not GitHub: a signed-out visitor to an [Authorize] page goes to
+        // /signin and chooses to continue. Challenging GitHub directly meant that, with a
+        // live GitHub session that had already authorised the app, GitHub bounced straight
+        // back and signing out signed you in again a second later (OP2-354).
+        o.DefaultChallengeScheme = CookieAuthenticationDefaults.AuthenticationScheme;
     })
     .AddCookie(o =>
     {
@@ -239,6 +269,19 @@ var auth = builder.Services
         o.AccessDeniedPath = "/denied";
         o.ExpireTimeSpan = TimeSpan.FromDays(7);
         o.SlidingExpiration = true;
+
+        // Every legitimate session carries op2:uid: GitHub sign-in adds it only after the
+        // allowlist passes, and a preview link mints it from the link's owner. A cookie
+        // without it was issued to an account the allowlist refused, back when that
+        // refusal was ignored (OP2-348) — and with sliding renewal it would have lived on
+        // indefinitely. Refused on every request, and cleared so it is not presented again.
+        o.Events.OnValidatePrincipal = async ctx =>
+        {
+            if (ctx.Principal?.FindFirst("op2:uid") is not null) return;
+
+            ctx.RejectPrincipal();
+            await ctx.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        };
     });
 
 if (gh.IsConfigured)
@@ -274,12 +317,16 @@ if (gh.IsConfigured)
                     .LogWarning("Denied sign-in for GitHub user {Login} (id {Id}) — not on the allowlist.",
                                 login, idClaim ?? "null");
 
-                // Stashed for OnRemoteFailure, which is where the redirect happens and
-                // which can no longer see the identity. Naming the refused account is the
-                // difference between "not authorised" and "you used the wrong login".
+                // Stashed for OnTicketReceived, which is where the refusal is enforced.
+                // Naming the refused account is the difference between "not authorised"
+                // and "you used the wrong login".
                 ctx.HttpContext.Items["op2:denied-login"] = login;
 
-                ctx.Fail($"GitHub user {login} is not authorised to use Outpost.");
+                // NOT ctx.Fail(). OAuthHandler builds the ticket from ctx.Principal after
+                // this event and never looks at its Result, so Fail here refused nobody:
+                // a GitHub account off the allowlist got a session cookie, just one with
+                // no op2:uid (found while testing OP2-343). Returning without the claim
+                // is what refuses it, in OnTicketReceived below.
                 return;
             }
 
@@ -294,12 +341,28 @@ if (gh.IsConfigured)
             ctx.Identity?.AddClaim(new Claim("op2:uid", user.Id.ToString()));
         };
 
+        // The allowlist's enforcement point: the last event before the cookie is issued,
+        // and one whose HandleResponse() the remote handler actually honours — it returns
+        // without signing in. Keyed on the op2:uid claim rather than on the stash, so any
+        // ticket that did not pass the gate above is refused, whatever the reason: fail
+        // closed. The claim is also what every page and endpoint scopes data by, so a
+        // session without it was never usable, only broken (500s) and wrongly signed in.
+        o.Events.OnTicketReceived = ctx =>
+        {
+            if (ctx.Principal?.FindFirst("op2:uid") is not null) return Task.CompletedTask;
+
+            ctx.Response.Redirect(DeniedUrl(
+                ctx.HttpContext.Items["op2:denied-login"] as string, ctx.ReturnUri));
+            ctx.HandleResponse();
+            return Task.CompletedTask;
+        };
+
+        // Everything else that goes wrong on the way back from GitHub: the user cancelled,
+        // the state or correlation cookie did not check out, GitHub refused the code.
         o.Events.OnRemoteFailure = ctx =>
         {
-            var denied = ctx.HttpContext.Items["op2:denied-login"] as string;
-            ctx.Response.Redirect(denied is null
-                ? "/denied"
-                : "/denied?login=" + Uri.EscapeDataString(denied));
+            ctx.Response.Redirect(DeniedUrl(
+                ctx.HttpContext.Items["op2:denied-login"] as string, ctx.Properties?.RedirectUri));
             ctx.HandleResponse();
             return Task.CompletedTask;
         };
@@ -406,23 +469,43 @@ app.MapWhen(c => c.Request.Path.StartsWithSegments("/mcp"),
         branch.UseEndpoints(e => e.MapMcp("/mcp"));
     });
 
-app.MapGet("/signin/github", (GitHubOptions o) =>
+// returnUrl is where the visitor was headed when sign-in interrupted them — the OAuth
+// consent screen, most importantly (OP2-343). It rides in the challenge's properties,
+// which GitHub's state parameter carries out and back, so the callback lands there.
+// Validated HERE rather than on the page that links to it: anyone can call this directly,
+// and an unchecked value would turn sign-in into an open redirect.
+app.MapGet("/signin/github", (GitHubOptions o, string? returnUrl) =>
     o.IsConfigured
         ? Results.Challenge(
-            new() { RedirectUri = "/" },
+            new() { RedirectUri = LocalReturnUrl.Sanitize(returnUrl) },
             [GitHubAuthenticationDefaults.AuthenticationScheme])
         : Results.Redirect("/denied?reason=unconfigured"));
 
+// To the sign-in page, which is anonymous, not to "/": that requires sign-in, and its
+// challenge is what used to sign the user straight back in (OP2-354).
 app.MapPost("/signout", async (HttpContext ctx) =>
 {
     await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    return Results.Redirect("/");
+    return Results.Redirect("/signin?signedOut=1");
 });
 
 // Liveness only — deliberately unauthenticated and says nothing about internals.
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
 
 await app.RunAsync();
+
+// Where a refused sign-in goes. The return address rides along so "sign in with a
+// different account" can still finish the consent flow it interrupted (OP2-343). It came
+// out of our own protected state, but is sanitised again: the denied page turns it into a
+// link, and that must never be able to point off this host.
+static string DeniedUrl(string? login, string? returnUrl)
+{
+    var query = new List<string>();
+    if (login is not null) query.Add("login=" + Uri.EscapeDataString(login));
+    var back = LocalReturnUrl.AsQuery(returnUrl);
+    if (back.Length > 0) query.Add(back);
+    return query.Count == 0 ? "/denied" : "/denied?" + string.Join('&', query);
+}
 
 // The endpoints an MCP client reaches with fetch(), and therefore the only ones that need
 // to answer a preflight. /oauth/authorize is missing on purpose: the browser navigates to

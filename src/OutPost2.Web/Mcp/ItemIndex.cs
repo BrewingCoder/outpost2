@@ -2,6 +2,8 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using OutPost2.Core.Connections;
+using OutPost2.Infrastructure.Connections;
 
 namespace OutPost2.Web.Mcp;
 
@@ -113,6 +115,28 @@ public static class Handles
               + $"item itself. List or search your {things} again and it comes back under a "
               + "fresh handle."
             : $"I don't have that one — list your {things} first, then tell me which.";
+
+    /// <summary>
+    /// What to say when the connection a handle came from cannot be had (OP2-323).
+    /// <para>
+    /// The index is per user, not per app, so a handle another session minted — or "the
+    /// second one" said after another session's listing — can point into a connection this
+    /// app was never allowed. To a limited app that must read exactly like a handle it never
+    /// had, word for word — so it gets <see cref="Unknown"/>. Naming the connection, or
+    /// saying it has gone, would confirm it exists. Only an unlimited caller hears the
+    /// truth, which for it is that the connection was removed.
+    /// </para>
+    /// </summary>
+    public static async Task<string> ConnectionUnavailable(
+        IItemIndex index, IConnectionStore connections, Guid userId, string? said, ItemRef item,
+        string things, CancellationToken ct) =>
+        await IsLimitedAsync(connections, userId, ct)
+            ? Unknown(index, userId, said, things)
+            : $"The {item.ConnectionLabel} connection has gone.";
+
+    /// <summary>True when the caller is a Claude app limited to some connections.</summary>
+    public static async Task<bool> IsLimitedAsync(IConnectionStore connections, Guid userId, CancellationToken ct) =>
+        LimitedConnections.AreLimited(await connections.ListAsync(userId, ct));
 }
 
 public sealed class ItemIndex : IItemIndex

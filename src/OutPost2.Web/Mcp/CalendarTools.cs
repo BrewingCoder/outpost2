@@ -717,12 +717,15 @@ public sealed class CalendarTools(
         if (item is null)
             return new(null, null, Handles.Unknown(index, UserId, said, "calendar"));
 
+        // The connection before the kind: "that's an email — <subject>" is a read of the
+        // item, and an app that may not use its connection does not get to read it (OP2-323).
+        var c = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
+        if (c is null)
+            return new(null, null, await Handles.ConnectionUnavailable(index, connections, UserId, said, item, "calendar", ct));
+
         if (item.Kind is not ItemKind.Event)
             return new(null, null,
                 $"\"{item.Ref}\" is an email — {item.Subject}. Use the mail tools for it.");
-
-        var c = await connections.FindByLabelAsync(UserId, item.ConnectionLabel, ct);
-        if (c is null) return new(null, null, $"The {item.ConnectionLabel} connection has gone.");
 
         foreach (var capability in capabilities)
         {

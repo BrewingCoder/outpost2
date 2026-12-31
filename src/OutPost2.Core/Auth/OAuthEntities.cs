@@ -30,11 +30,15 @@ public sealed class OAuthAuthCode
     public required string CodeChallenge { get; init; }
 
     /// <summary>
-    /// Connections this grant may reach, newline-separated, or empty for all of them.
-    /// Lets a phone connector be limited to "home" while leaving the employer's mailbox
-    /// out of reach — the honest answer to "do I want work mail on my personal assistant".
+    /// Connections this grant may reach, in <see cref="ConnectionLimit"/>'s stored form:
+    /// empty for all of them, otherwise newline-separated connection ids, or
+    /// <see cref="ConnectionLimit.StoredNothing"/>. Lets a phone connector be limited to
+    /// "home" while leaving the employer's mailbox out of reach — the honest answer to "do
+    /// I want work mail on my personal assistant".
     /// </summary>
     public string ConnectionScope { get; set; } = "";
+
+    public ConnectionLimit Limit() => ConnectionLimit.FromStored(ConnectionScope);
 
     public required DateTimeOffset ExpiresAt { get; init; }
     public DateTimeOffset? ConsumedAt { get; set; }
@@ -60,7 +64,11 @@ public sealed class OAuthToken
     /// <summary>Opaque refresh token hash, so a long-lived session never needs a long-lived access token.</summary>
     public string? RefreshTokenHash { get; set; }
 
-    /// <summary>Empty means every connection. Otherwise newline-separated labels.</summary>
+    /// <summary>
+    /// Which connections this token reaches, in <see cref="ConnectionLimit"/>'s stored form.
+    /// Empty means every connection, including ones added later — a choice the user made
+    /// explicitly on the consent page. Otherwise connection ids, never labels (OP2-323).
+    /// </summary>
     public string ConnectionScope { get; set; } = "";
 
     public DateTimeOffset IssuedAt { get; init; } = DateTimeOffset.UtcNow;
@@ -76,14 +84,9 @@ public sealed class OAuthToken
 
     public bool IsUsable(DateTimeOffset now) => RevokedAt is null && now < ExpiresAt;
 
-    public IReadOnlyList<string> Connections() =>
-        ConnectionScope.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    /// <summary>What this token may reach. Enforced for every MCP call by the connection store.</summary>
+    public ConnectionLimit Limit() => ConnectionLimit.FromStored(ConnectionScope);
 
-    /// <summary>True when this token may act on the named connection.</summary>
-    public bool Allows(string connectionLabel)
-    {
-        var scope = Connections();
-        return scope.Count == 0 ||
-               scope.Any(s => string.Equals(s, connectionLabel, StringComparison.OrdinalIgnoreCase));
-    }
+    /// <summary>True when this token may act on the connection with this id.</summary>
+    public bool Allows(Guid connectionId) => Limit().Allows(connectionId);
 }

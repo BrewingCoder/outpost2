@@ -244,6 +244,8 @@ public sealed class OAuthFlowTests : IClassFixture<FormBindingTests.Factory>, ID
             new("redirect_uri", Redirect),
             new("code_challenge", challenge),
             new("state", "xyz"),
+            // Every connection is a choice the form has to make, not what an empty one means.
+            new("access", "all"),
             new("__RequestVerificationToken", af.Groups[1].Value),
         ]));
 
