@@ -36,6 +36,10 @@ public sealed class MailProviderSeamTests
         public List<string> Calls { get; } = [];
         public List<OutgoingMail> Sent { get; } = [];
 
+        /// <summary>Overrides the default one-line body; the read_mail paging tests set it.</summary>
+        public Func<bool, string>? BodyFor { get; set; }
+        public int StrippedHistoryChars { get; set; }
+
         private MailSummary Summary(Connection c) => new()
         {
             Id = $"{tag}-1", ConnectionLabel = c.Label, Subject = $"Hello from {tag}",
@@ -61,13 +65,14 @@ public sealed class MailProviderSeamTests
         public Task<MailMessage?> ReadAsync(
             Connection c, string messageId, bool full = false, CancellationToken ct = default)
         {
-            Calls.Add($"read {c.Label} {messageId}");
+            Calls.Add($"read {c.Label} {messageId}{(full ? " full" : "")}");
             return Task.FromResult<MailMessage?>(new MailMessage
             {
                 Id = messageId, ConnectionLabel = c.Label, Subject = $"Hello from {tag}",
                 From = $"someone@{tag}.example", To = ["me@example.com"], Cc = [],
                 ReceivedAt = new DateTimeOffset(2026, 11, 3, 9, 30, 0, TimeSpan.Zero),
-                IsRead = true, HasAttachments = false, Body = $"Body from {tag}.", QuotedHistoryStripped = true,
+                IsRead = true, HasAttachments = false, Body = BodyFor?.Invoke(full) ?? $"Body from {tag}.",
+                QuotedHistoryStripped = true, StrippedHistoryChars = StrippedHistoryChars,
             });
         }
 
@@ -412,5 +417,114 @@ public sealed class MailProviderSeamTests
         var lines = said.Split('\n');
         Assert.Contains(lines, l => l.Contains("Hello from outlook") && l.Contains("-05:00") && !l.Contains("unavailable"));
         Assert.Contains(lines, l => l.Contains("Hello from gmail") && l.Contains("unavailable"));
+    }
+
+    // ── read_mail paging ─────────────────────────────────────────────────────
+
+    /// <summary>A synthetic body about three windows long, every paragraph numbered.</summary>
+    private static string LongBody(string tag = "") => string.Concat(Enumerable.Range(1, 300)
+        .Select(i => $"Paragraph {i:D4}{tag} says nothing in particular, at some length to fill the window.\n\n"));
+
+    private static readonly System.Text.RegularExpressions.Regex BodyFrom = new(@"bodyFrom: (\d+)");
+
+    /// <summary>Follows read_mail's continuation notes to the end, as a caller would.</summary>
+    private static async Task<List<string>> ReadAllPages(MailTools tools, bool full)
+    {
+        var pages = new List<string>();
+        var from = 0;
+        while (true)
+        {
+            var said = await tools.ReadMail("1", full: full, bodyFrom: from);
+            pages.Add(said);
+            var next = BodyFrom.Match(said);
+            if (!next.Success) return pages;
+
+            var to = int.Parse(next.Groups[1].Value);
+            Assert.True(to > from, "a continuation must move forward");
+            from = to;
+            Assert.True(pages.Count < 20, "paging never finished");
+        }
+    }
+
+    [Fact]
+    public async Task Full_returns_a_long_body_whole_in_parts_and_the_note_names_the_exact_call()
+    {
+        // The defect: full: true still clamped at 8,000 characters while the clamp told the
+        // caller to "ask for the full message" - which is what they had just done.
+        var w = Build();
+        w.Google!.BodyFor = full => LongBody(full ? " (with history)" : "");
+        await w.Tools.ListMail("personal");
+
+        var pages = await ReadAllPages(w.Tools, full: true);
+
+        Assert.True(pages.Count > 1);
+        var all = string.Join("\n", pages);
+        for (var i = 1; i <= 300; i++) Assert.Contains($"Paragraph {i:D4} (with history)", all);
+
+        foreach (var page in pages)
+        {
+            Assert.Contains(Untrusted.OpenPrefix + "message body", page);
+            Assert.Contains(Untrusted.ClosePrefix, page);
+            Assert.DoesNotContain("ask for the full message", page);
+        }
+
+        // Every part but the last says how to go on, repeating full so the offset is into
+        // the same text; the last says nothing more.
+        foreach (var page in pages[..^1])
+            Assert.Matches(@"Call read_mail again with message: '[^']+', full: true, bodyFrom: \d+ to read on", page);
+        Assert.DoesNotContain("more characters of this message", pages[^1]);
+        Assert.All(w.Google.Calls.Where(c => c.StartsWith("read")), c => Assert.EndsWith(" full", c));
+    }
+
+    [Fact]
+    public async Task A_long_body_pages_without_full_too_and_does_not_ask_for_it()
+    {
+        var w = Build();
+        w.Google!.BodyFor = _ => LongBody();
+        await w.Tools.ListMail("personal");
+
+        var pages = await ReadAllPages(w.Tools, full: false);
+
+        Assert.True(pages.Count > 1);
+        var all = string.Join("\n", pages);
+        Assert.Contains("Paragraph 0300", all);
+        Assert.DoesNotContain("full: true", pages[0]);
+        Assert.Contains("bodyFrom:", pages[0]);
+    }
+
+    [Fact]
+    public async Task A_short_body_has_no_continuation_note()
+    {
+        var w = Build();
+        await w.Tools.ListMail("personal");
+
+        var said = await w.Tools.ReadMail("1", full: true);
+
+        Assert.Contains("Body from gmail.", said);
+        Assert.DoesNotContain("bodyFrom", said);
+    }
+
+    [Fact]
+    public async Task Reading_past_the_end_of_the_body_says_so()
+    {
+        var w = Build();
+        await w.Tools.ListMail("personal");
+
+        var said = await w.Tools.ReadMail("1", bodyFrom: 5_000);
+
+        Assert.Contains("nothing is left from 5,000", said);
+    }
+
+    [Fact]
+    public async Task Stripped_history_names_the_exact_call_that_brings_it_back()
+    {
+        var w = Build();
+        w.Google!.StrippedHistoryChars = 1_234;
+        await w.Tools.ListMail("personal");
+
+        var said = await w.Tools.ReadMail("1");
+
+        Assert.Matches(@"Quoted history left out of this message - about 1,234 characters\. "
+                     + @"Call read_mail again with message: '[^']+', full: true to include it\.", said);
     }
 }

@@ -167,11 +167,18 @@ public sealed partial class MailTools(
         return sb.ToString().TrimEnd();
     }
 
+    /// <summary>
+    /// How much of a message body one read_mail returns. The rest comes in further parts by
+    /// bodyFrom, so nothing is out of reach; the limit only keeps one reply a sensible size.
+    /// </summary>
+    private const int BodyWindow = 8_000;
+
     [McpServerTool(Name = "read_mail", ReadOnly = true, OpenWorld = true)]
-    [Description("Read a message in full. Pass the handle from the last listing, e.g. 'a7kq', or the number, e.g. '2'. Quoted reply history is left out by default; set full to true to get the whole body including everything quoted below it.")]
+    [Description("Read a message in full. Pass the handle from the last listing, e.g. 'a7kq', or the number, e.g. '2'. Quoted reply history is left out by default; set full to true to get the whole body including everything quoted below it. A very long body is returned in parts; if the reply says it continues, call again with the bodyFrom it gives before answering any question about the rest.")]
     public async Task<string> ReadMail(
         [Description("The handle in square brackets from the listing, or the number shown beside it.")] string message,
         [Description("Include the quoted history as well. Use when the message says history was left out and you need it — a forward already includes its original without this.")] bool full = false,
+        [Description("Character offset to resume the body from. Only needed when a previous call said the body continues; pass the offset it gave you, with the same full value.")] int bodyFrom = 0,
         CancellationToken ct = default)
     {
         var found = await ResolveAsync(message, ct, Capabilities.MailRead);
@@ -182,6 +189,10 @@ public sealed partial class MailTools(
         {
             var m = await mail.ReadAsync(c, item.ItemId, full, ct);
             if (m is null) return "That message no longer exists.";
+
+            if (bodyFrom > 0 && bodyFrom >= m.Body.Length)
+                return $"That message's body is only {m.Body.Length:N0} characters long"
+                     + $"{(full ? " with its history" : "")}; nothing is left from {bodyFrom:N0}.";
 
             var sb = new StringBuilder();
             sb.AppendLine($"From: {Untrusted.Scrub(m.From)}");
@@ -213,18 +224,36 @@ public sealed partial class MailTools(
                 sb.AppendLine($"Importance: {m.Importance.Wire()}");
             if (m.HasAttachments) sb.AppendLine("Has attachments.");
             sb.AppendLine();
-            sb.AppendLine(Untrusted.Fence("message body", HtmlToText.Clamp(m.Body, 8000)));
+            if (bodyFrom > 0) sb.AppendLine($"Body from character {bodyFrom:N0}:");
+
+            // Paged, not clamped. The old 8,000-character clamp told the caller to "ask for
+            // the full message", and there was no way to: full: true only put the quoted
+            // history back and was clamped just the same, so the end of a long message could
+            // not be reached at all. Same continuation pattern as get_issue's descriptionFrom.
+            var (part, remaining) = TextWindow.Take(m.Body, bodyFrom, BodyWindow);
+            sb.AppendLine(Untrusted.Fence("message body", part));
+
+            var again = $"Call read_mail again with message: '{item.Ref}'";
+
+            if (remaining > 0)
+            {
+                // Offsets are into the body as THIS call shaped it, so the continuation must
+                // repeat full or it would resume inside a different text.
+                sb.AppendLine();
+                sb.AppendLine($"[{remaining:N0} more characters of this message. {again}, "
+                            + $"{(full ? "full: true, " : "")}bodyFrom: {m.Body.Length - remaining} to read on.]");
+            }
 
             // Say so when content was removed (OP2-303). A body that simply stops is
             // indistinguishable from one that had nothing more in it, and that silence is
             // what sent an agent back to the user to ask for text sitting in their own
-            // mailbox. The count makes it concrete, and naming the parameter makes it
+            // mailbox. The count makes it concrete, and naming the exact call makes it
             // actionable rather than just an apology.
             if (m.StrippedHistoryChars > 0)
             {
                 sb.AppendLine();
-                sb.AppendLine($"[Quoted history left out - about {m.StrippedHistoryChars:N0} "
-                            + "more characters below this. Read it with full: true.]");
+                sb.AppendLine($"[Quoted history left out of this message - about {m.StrippedHistoryChars:N0} "
+                            + $"characters. {again}, full: true to include it.]");
             }
 
             return sb.ToString().TrimEnd();
