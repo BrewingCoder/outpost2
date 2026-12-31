@@ -183,8 +183,23 @@ public static class ToolArgumentRepair
         try
         {
             using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.ValueKind != want) return false;
-            parsed = doc.RootElement.Clone();
+            var root = doc.RootElement;
+
+            // Encoded twice: the JSON text was itself sent as a quoted JSON string, quotes
+            // and escapes included. Seen live from a client passing a value through
+            // literally. One more level is unambiguous; beyond that, refuse.
+            if (root.ValueKind == JsonValueKind.String)
+            {
+                var inner = root.GetString();
+                if (string.IsNullOrWhiteSpace(inner)) return false;
+                using var innerDoc = JsonDocument.Parse(inner);
+                if (innerDoc.RootElement.ValueKind != want) return false;
+                parsed = innerDoc.RootElement.Clone();
+                return true;
+            }
+
+            if (root.ValueKind != want) return false;
+            parsed = root.Clone();
             return true;
         }
         catch (JsonException)

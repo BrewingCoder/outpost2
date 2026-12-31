@@ -45,6 +45,27 @@ public sealed class ToolArgumentRepairTests
     }
 
     [Fact]
+    public void JSON_text_quoted_once_more_is_unwrapped_one_level()
+    {
+        // Seen live: a client passed the text through literally, quotes and all, so the
+        // server received a JSON string whose content is itself a JSON string.
+        var doubled = JsonSerializer.Serialize(JsonSerializer.Serialize("{\"Type\": \"Task\"}"));
+        var (problem, args) = Run($$"""{"fields":{{doubled}}}""");
+
+        Assert.Null(problem);
+        Assert.Equal("Task", args["fields"].Deserialize<Dictionary<string, string>>()!["Type"]);
+    }
+
+    [Fact]
+    public void Three_levels_of_quoting_are_refused_not_guessed()
+    {
+        var tripled = JsonSerializer.Serialize(JsonSerializer.Serialize(JsonSerializer.Serialize("{\"Type\": \"Task\"}")));
+        var (problem, _) = Run($$"""{"fields":{{tripled}}}""");
+
+        Assert.Contains("'fields' was given as text", problem);
+    }
+
+    [Fact]
     public void Numbers_and_booleans_in_a_text_map_are_written_as_text()
     {
         // {"Story Points": 2} plainly means "2"; the binder for Dictionary<string,string>
