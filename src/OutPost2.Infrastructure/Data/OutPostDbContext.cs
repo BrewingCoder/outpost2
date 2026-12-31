@@ -223,6 +223,9 @@ public sealed class OutPostDbContext(DbContextOptions<OutPostDbContext> options)
             // Refresh lookups hit this on every renewal.
             e.HasIndex(t => t.RefreshTokenHash);
             e.HasIndex(t => new { t.UserId, t.RevokedAt });
+
+            // Reuse detection revokes a family in one statement (OP2-324).
+            e.HasIndex(t => t.FamilyId);
         });
 
         modelBuilder.Entity<StagedFile>(e =>

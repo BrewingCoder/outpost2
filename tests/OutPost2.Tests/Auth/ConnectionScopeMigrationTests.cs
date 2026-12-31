@@ -93,29 +93,40 @@ public sealed class ConnectionScopeMigrationTests : IAsyncLifetime
         _bobsLab = Conn(_bob, "lab");
         ctx.Connections.AddRange(_home, _work, _mixed, _bobsLab);
 
+        await ctx.SaveChangesAsync();
+
+        // The token and code rows go in as SQL, naming only the columns that existed at
+        // `Before`. Through the entity, EF would write every column today's model has, and
+        // a later migration adding one (OP2-324's families) would break this seed.
+        var now = DateTimeOffset.UtcNow;
         foreach (var (key, owner, stored) in Rows)
         {
             var user = owner == "alice" ? _alice : _bob;
-            ctx.OAuthTokens.Add(new OAuthToken
-            {
-                TokenHash = "tok-" + key, UserId = user, ClientId = "synthetic", ConnectionScope = stored,
-                ExpiresAt = DateTimeOffset.UtcNow.AddHours(1),
-            });
-            ctx.OAuthAuthCodes.Add(new OAuthAuthCode
-            {
-                Code = "code-" + key, ClientId = "synthetic", UserId = user, RedirectUri = "https://example.test/cb",
-                CodeChallenge = "synthetic", ConnectionScope = stored, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
-            });
-        }
+            var (tok, code, hour, five) = ("tok-" + key, "code-" + key, now.AddHours(1), now.AddMinutes(5));
 
-        await ctx.SaveChangesAsync();
+            await ctx.Database.ExecuteSqlAsync($"""
+                INSERT INTO oauth_tokens ("TokenHash", "UserId", "ClientId", "ConnectionScope", "IssuedAt", "ExpiresAt")
+                VALUES ({tok}, {user}, 'synthetic', {stored}, {now}, {hour})
+                """);
+            await ctx.Database.ExecuteSqlAsync($"""
+                INSERT INTO oauth_auth_codes ("Code", "ClientId", "UserId", "RedirectUri", "CodeChallenge", "ConnectionScope", "ExpiresAt")
+                VALUES ({code}, 'synthetic', {user}, 'https://example.test/cb', 'synthetic', {stored}, {five})
+                """);
+        }
     }
 
+    private sealed record Stored(string Key, string Scope);
+
+    /// <summary>Read back as SQL, for the same reason the rows went in that way.</summary>
     private async Task<Dictionary<string, (string Token, string Code)>> StoredAsync()
     {
         await using var ctx = Context();
-        var tokens = await ctx.OAuthTokens.AsNoTracking().ToDictionaryAsync(t => t.TokenHash["tok-".Length..], t => t.ConnectionScope);
-        var codes = await ctx.OAuthAuthCodes.AsNoTracking().ToDictionaryAsync(c => c.Code["code-".Length..], c => c.ConnectionScope);
+        var tokens = (await ctx.Database.SqlQuery<Stored>(
+                $"""SELECT substr("TokenHash", 5) AS "Key", "ConnectionScope" AS "Scope" FROM oauth_tokens""").ToListAsync())
+            .ToDictionary(t => t.Key, t => t.Scope);
+        var codes = (await ctx.Database.SqlQuery<Stored>(
+                $"""SELECT substr("Code", 6) AS "Key", "ConnectionScope" AS "Scope" FROM oauth_auth_codes""").ToListAsync())
+            .ToDictionary(c => c.Key, c => c.Scope);
         return tokens.ToDictionary(t => t.Key, t => (t.Value, codes[t.Key]));
     }
 

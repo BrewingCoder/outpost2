@@ -43,6 +43,14 @@ public sealed class OAuthAuthCode
     public required DateTimeOffset ExpiresAt { get; init; }
     public DateTimeOffset? ConsumedAt { get; set; }
 
+    /// <summary>
+    /// The token family this code started, stamped in the same statement that consumes it
+    /// (OP2-325). Null until then. A code presented again after it was spent is the shape of
+    /// a leaked code, and RFC 9700 §4.2.4 says to revoke what it minted: this is how we find
+    /// that.
+    /// </summary>
+    public Guid? FamilyId { get; set; }
+
     public bool IsUsable(DateTimeOffset now) => ConsumedAt is null && now < ExpiresAt;
 }
 
@@ -72,10 +80,45 @@ public sealed class OAuthToken
     public string ConnectionScope { get; set; } = "";
 
     public DateTimeOffset IssuedAt { get; init; } = DateTimeOffset.UtcNow;
+
+    /// <summary>When the ACCESS token stops working. An hour, never past <see cref="FamilyExpiresAt"/>.</summary>
     public required DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>
+    /// Every token descended from one consent shares this (OP2-324). A code redemption starts
+    /// a family; each refresh adds the next generation to it. When a token that was already
+    /// rotated is presented again, someone else has a copy of it — and since there is no
+    /// telling which copy is the real client's, the whole family is revoked, the newest token
+    /// included (RFC 9700 §4.14.2).
+    /// <para>
+    /// Tokens that existed before the migration each got a family of their own: the link to
+    /// their predecessors was never stored, so it cannot be recovered.
+    /// </para>
+    /// </summary>
+    public Guid FamilyId { get; set; }
+
+    /// <summary>
+    /// The absolute end of the grant, set at consent and inherited unchanged by every rotation,
+    /// so use cannot keep a grant alive forever. See <c>OAuthOptions.RefreshAbsoluteLifetime</c>.
+    /// </summary>
+    public DateTimeOffset FamilyExpiresAt { get; set; }
+
+    /// <summary>
+    /// When THIS refresh token stops working if it is never used: the idle limit from its
+    /// issue, capped at <see cref="FamilyExpiresAt"/>.
+    /// </summary>
+    public DateTimeOffset RefreshExpiresAt { get; set; }
 
     /// <summary>Set by "disconnect Claude". Checked on every call, so revocation is immediate.</summary>
     public DateTimeOffset? RevokedAt { get; set; }
+
+    /// <summary>
+    /// When this token's refresh half was spent on a rotation — as opposed to being revoked by
+    /// the user. Always set together with <see cref="RevokedAt"/>. It is what tells a replay of
+    /// a rotated token (theft, or a client racing itself) from a token that was simply turned
+    /// off, and its timestamp is what separates those two.
+    /// </summary>
+    public DateTimeOffset? RotatedAt { get; set; }
 
     public DateTimeOffset? LastUsedAt { get; set; }
 
@@ -83,6 +126,10 @@ public sealed class OAuthToken
     public string? Label { get; set; }
 
     public bool IsUsable(DateTimeOffset now) => RevokedAt is null && now < ExpiresAt;
+
+    /// <summary>Whether the refresh half could still be exchanged, ignoring who presents it.</summary>
+    public bool CanRefresh(DateTimeOffset now) =>
+        RevokedAt is null && RefreshTokenHash is not null && now < RefreshExpiresAt && now < FamilyExpiresAt;
 
     /// <summary>What this token may reach. Enforced for every MCP call by the connection store.</summary>
     public ConnectionLimit Limit() => ConnectionLimit.FromStored(ConnectionScope);
