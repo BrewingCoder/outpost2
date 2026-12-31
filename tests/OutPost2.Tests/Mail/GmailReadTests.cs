@@ -207,10 +207,10 @@ public sealed class GmailReadTests
          "body":{"size":{{data.Length}},"data":"{{data}}"} }
         """;
 
-    private static string Envelope(string mimeType, string parts, string extraHeaders = "") => $$"""
+    private static string Envelope(string mimeType, string parts, string extraHeaders = "", string subject = "Thursday") => $$"""
         {"partId":"","mimeType":"{{mimeType}}","filename":"",
          "headers":[{{H("From", "Ann Lee <ann@example.com>")}},{{H("To", "\"Lee, Jordan\" <jordan@example.com>, me@example.com")}},
-                    {{H("Cc", "Sam <sam@example.com>")}},{{H("Subject", "Thursday")}},
+                    {{H("Cc", "Sam <sam@example.com>")}},{{H("Subject", subject)}},
                     {{H("Date", "Mon, 3 Nov 2026 09:29:41 +0000 (UTC)")}}{{extraHeaders}}],
          "body":{"size":0},"parts":[{{parts}}]}
         """;
@@ -261,6 +261,80 @@ public sealed class GmailReadTests
         Assert.Contains("Yes, 3pm works.", m.Body);
         Assert.DoesNotContain("Can we move Thursday", m.Body);
         Assert.True(m.QuotedHistoryStripped);
+    }
+
+    // ── forwards (OP2-303, Gmail side) ───────────────────────────────────────
+
+    /// <summary>
+    /// A cover note above a gmail_quote block, the way Gmail lays out a forward whose
+    /// original arrived as a reply: on its own, StripHtmlQuote would cut everything from
+    /// the quote down - the forwarded message itself.
+    /// </summary>
+    private const string CoverAndQuote =
+        "<div dir=\"ltr\">Sorry, I forgot to cc you.</div><br>"
+      + "<div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On Mon, 3 Nov 2026 at 09:00, Jane Roe wrote:<br></div>"
+      + "<blockquote class=\"gmail_quote\">The dishwasher has flooded the utility room for the third time this month.</blockquote></div>";
+
+    private static (GmailService Mail, Gmail Wire) Forwarded(string subject) =>
+        Build(_ => Full(Envelope("multipart/alternative", Part("1", "text/html", B64Url(CoverAndQuote)), subject: subject)));
+
+    [Theory]
+    [InlineData("Fwd: the dishwasher")]
+    [InlineData("FW: the dishwasher")]
+    [InlineData("WG: die Spülmaschine")]       // German Outlook
+    [InlineData("[EXTERNAL] Fwd: the dishwasher")]
+    [InlineData("=?UTF-8?Q?Fwd:_the_dishwasher?=")]   // decoded before it is judged
+    public async Task A_gmail_forward_keeps_the_message_it_forwards(string subject)
+    {
+        var (mail, _) = Forwarded(subject);
+
+        var m = (await mail.ReadAsync(Personal, "18c1"))!;
+
+        Assert.Contains("Sorry, I forgot to cc you.", m.Body);
+        Assert.Contains("flooded the utility room", m.Body);
+        Assert.False(m.QuotedHistoryStripped);
+        Assert.Equal(0, m.StrippedHistoryChars);
+    }
+
+    [Fact]
+    public async Task A_gmail_reply_to_a_forward_still_strips_and_says_how_much_it_left_out()
+    {
+        // Only the outermost prefix decides; here the newest text is the point.
+        var (mail, _) = Forwarded("Re: Fwd: the dishwasher");
+
+        var m = (await mail.ReadAsync(Personal, "18c1"))!;
+
+        Assert.Contains("Sorry, I forgot to cc you.", m.Body);
+        Assert.DoesNotContain("flooded the utility room", m.Body);
+        Assert.True(m.QuotedHistoryStripped);
+        Assert.True(m.StrippedHistoryChars > 0, "a gmail message whose history was dropped must say so");
+    }
+
+    [Fact]
+    public async Task Full_returns_everything_from_gmail_even_on_a_reply()
+    {
+        var (mail, _) = Forwarded("Re: Fwd: the dishwasher");
+
+        var m = (await mail.ReadAsync(Personal, "18c1", full: true))!;
+
+        Assert.Contains("flooded the utility room", m.Body);
+        Assert.False(m.QuotedHistoryStripped);
+        Assert.Equal(0, m.StrippedHistoryChars);
+    }
+
+    [Fact]
+    public async Task A_plain_text_gmail_forward_keeps_its_original_too()
+    {
+        const string plain = "Sorry, I forgot to cc you.\n\nOn Mon, 3 Nov 2026 at 09:00, Jane Roe <jane@example.com> wrote:\n"
+                           + "> The dishwasher has flooded the utility room.\n";
+        var (mail, _) = Build(_ => Full(Envelope("multipart/alternative",
+            Part("0", "text/plain", B64Url(plain)), subject: "Fwd: the dishwasher")));
+
+        var m = (await mail.ReadAsync(Personal, "18c1"))!;
+
+        Assert.Contains("flooded the utility room", m.Body);
+        Assert.False(m.QuotedHistoryStripped);
+        Assert.Equal(0, m.StrippedHistoryChars);
     }
 
     [Fact]
