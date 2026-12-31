@@ -21,13 +21,17 @@ public static class PreviewEndpoints
         // ── redeem ──────────────────────────────────────────────────────────
         // Anonymous by necessity: the whole point is that the caller cannot sign in.
         app.MapGet("/preview", async (
-            HttpContext ctx, IPreviewLinkService links, [FromQuery] string? t, [FromQuery] string? to) =>
+            HttpContext ctx, IPreviewLinkService links, UserAccess access,
+            [FromQuery] string? t, [FromQuery] string? to) =>
         {
             var userId = await links.RedeemAsync(t ?? "", Describe(ctx));
 
             // One message for unknown, expired and revoked alike. Telling them apart tells
-            // a prober which of their guesses was once real.
-            if (userId is null) return Results.Redirect("/denied?reason=preview");
+            // a prober which of their guesses was once real. A link whose owner is no longer
+            // on the allowlist is the same dead link (OP2-326): the session it would mint
+            // is refused on its first request anyway, so it is not minted at all.
+            if (userId is null || !await access.AllowsAsync(userId.Value, ctx.RequestAborted))
+                return Results.Redirect("/denied?reason=preview");
 
             var identity = new ClaimsIdentity(
             [

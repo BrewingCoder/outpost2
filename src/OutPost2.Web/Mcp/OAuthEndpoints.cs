@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http.Extensions;
 using OutPost2.Core.Auth;
 using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Connections;
+using OutPost2.Web.Auth;
 using OutPost2.Web.Connections;
 
 namespace OutPost2.Web.Mcp;
@@ -125,7 +126,7 @@ public static class OAuthEndpoints
 
         // The consent form posts here.
         app.MapPost("/oauth/approve", async (
-            HttpContext ctx, IOAuthService oauth, IConnectionStore store,
+            HttpContext ctx, IOAuthService oauth, IConnectionStore store, UserAccess allowlist,
             [FromForm] string client_id, [FromForm] string redirect_uri,
             [FromForm] string code_challenge, [FromForm] string? state,
             [FromForm] string? access) =>
@@ -152,6 +153,10 @@ public static class OAuthEndpoints
                     $"&state={Uri.EscapeDataString(state ?? "")}" +
                     $"&error={Uri.EscapeDataString(problem!)}");
 
+            // The cookie is already re-checked against the allowlist on every request; this
+            // is the point a grant is minted, so it does not rely on that alone (OP2-326).
+            if (!await allowlist.AllowsAsync(userId, ctx.RequestAborted)) return Results.Forbid();
+
             var code = await oauth.IssueAuthCodeAsync(
                 client_id, userId, redirect_uri, code_challenge, limit);
 
@@ -163,9 +168,15 @@ public static class OAuthEndpoints
         }).RequireAuthorization();
 
         // ── token ───────────────────────────────────────────────────────────
-        app.MapPost("/oauth/token", async (HttpContext ctx, IOAuthService oauth) =>
+        app.MapPost("/oauth/token", async (HttpContext ctx, IOAuthService oauth, UserAccess access) =>
         {
             var form = await ctx.Request.ReadFormAsync();
+
+            // A refresh or a code for someone taken off the allowlist (OP2-326). Without this
+            // a Claude app's refresh token renewed itself indefinitely after the removal.
+            if (await access.RefusesGrantAsync(form, ctx.RequestAborted))
+                return Results.Json(new { error = "invalid_grant" }, statusCode: 400);
+
             var grantType = form["grant_type"].ToString();
             var clientId = form["client_id"].ToString();
 
@@ -291,7 +302,7 @@ public sealed class McpBearerMiddleware(RequestDelegate next, string publicBaseU
     /// <summary>Which connections the token reaches, as <see cref="ConnectionLimit.ToClaim"/> wrote it.</summary>
     public const string LimitClaim = "op2:connections";
 
-    public async Task InvokeAsync(HttpContext ctx, IOAuthService oauth)
+    public async Task InvokeAsync(HttpContext ctx, IOAuthService oauth, UserAccess access)
     {
         var header = ctx.Request.Headers.Authorization.ToString();
 
@@ -302,7 +313,10 @@ public sealed class McpBearerMiddleware(RequestDelegate next, string publicBaseU
         }
 
         var token = await oauth.ValidateAsync(header["Bearer ".Length..].Trim());
-        if (token is null)
+
+        // A live token for someone no longer on the allowlist is as good as none (OP2-326).
+        // The same 401 and challenge, so the client does what it does for any dead token.
+        if (token is null || !await access.AllowsAsync(token.UserId, ctx.RequestAborted))
         {
             await ChallengeAsync(ctx, "invalid_token");
             return;
