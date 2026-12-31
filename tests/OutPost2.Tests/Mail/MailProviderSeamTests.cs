@@ -85,7 +85,7 @@ public sealed class MailProviderSeamTests
 
         // Not part of the seam under test.
         public Task<ReplySent> SendReplyAsync(Connection c, string m, ReplyKind k, string b, IReadOnlyList<string>? f = null,
-            RecipientEdit? e = null, MailImportance i = MailImportance.Normal, CancellationToken ct = default) => throw new NotSupportedException();
+            RecipientEdit? e = null, MailImportance i = MailImportance.Normal, MailBodyFormat fm = MailBodyFormat.Markdown, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ClearPreview> PreviewClearAsync(Connection c, ClearTarget t, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ClearOutcome> ClearAsync(Connection c, ClearTarget t, int ceiling = 1000, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<ClearOutcome> RecoverAsync(Connection c, string from, int ceiling = 1000, CancellationToken ct = default) => throw new NotSupportedException();
@@ -230,6 +230,96 @@ public sealed class MailProviderSeamTests
 
         Assert.Contains("Body from outlook.", said);
         Assert.Contains(w.Calendar.Calls, c => c.Name == "MailboxZoneAsync");
+    }
+
+    [Theory]
+    [InlineData(null, MailBodyFormat.Markdown)]
+    [InlineData("text", MailBodyFormat.Text)]
+    [InlineData("html", MailBodyFormat.Html)]
+    public async Task Send_mail_hands_the_body_format_to_the_provider(string? said, MailBodyFormat expected)
+    {
+        // OP2-306: the tool is where the caller's choice enters, and nothing below it can
+        // recover a format the tool dropped.
+        var w = Build();
+
+        await w.Tools.SendMail("a@example.com", "Hi", "  indented\n**as is**", connection: "work", bodyFormat: said);
+
+        var sent = Assert.Single(w.Microsoft.Sent);
+        Assert.Equal(expected, sent.Format);
+        Assert.Equal("  indented\n**as is**", sent.Body);
+    }
+
+    [Fact]
+    public async Task An_unknown_body_format_is_refused_and_nothing_is_sent()
+    {
+        var w = Build();
+
+        var said = await w.Tools.SendMail("a@example.com", "Hi", "Hello.", connection: "work", bodyFormat: "rtf");
+
+        Assert.Contains("markdown (the default), text or html", said);
+        Assert.Contains("Nothing was sent", said);
+        Assert.Empty(w.Microsoft.Sent);
+        Assert.Empty(w.Google!.Sent);
+    }
+
+    [Fact]
+    public async Task Send_mail_with_attachments_queues_the_body_format_and_keys_it_apart()
+    {
+        var work = Conn("work", ProviderKind.Microsoft);
+        IReadOnlyList<Connection> all = [work];
+        var (store, _) = Stub<IConnectionStore>.Create(new() { ["ListAsync"] = _ => Task.FromResult(all) });
+
+        var file = new StagedFile
+        {
+            UserId = User, Name = "script", FileName = "script.py", ContentType = "text/x-python",
+            SizeBytes = 10, StorageKey = "k", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1),
+        };
+        var (staging, _) = Stub<IStagingService>.Create(new()
+        {
+            ["FindByNameAsync"] = _ => Task.FromResult<StagedFile?>(file),
+        });
+
+        var queued = new List<(string Key, SendMailPayload Payload)>();
+        var (jobs, _) = Stub<IJobService>.Create(new()
+        {
+            ["EnqueueAsync"] = a =>
+            {
+                var payload = (SendMailPayload)a[3]!;
+                queued.Add(((string)a[4]!, payload));
+                return Task.FromResult((new Core.Jobs.Job
+                {
+                    UserId = User, Kind = Core.Jobs.JobKind.SendMail, Description = "d",
+                    Payload = System.Text.Json.JsonSerializer.Serialize(payload), IdempotencyKey = (string)a[4]!,
+                }, false));
+            },
+        });
+        var (tickets, _) = Stub<IUploadTicketService>.Create([]);
+        var http = new HttpContextAccessor
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("op2:uid", User.ToString())], "test")),
+            },
+        };
+        var tools = new FileAndJobTools(http, staging, tickets, store, jobs, new PublicUrls("https://op2.example"));
+
+        await tools.SendWithAttachments("a@example.com", "s", "print(1)", "script", connection: "work");
+        await tools.SendWithAttachments("a@example.com", "s", "print(1)", "script", connection: "work", bodyFormat: "text");
+        var refused = await tools.SendWithAttachments("a@example.com", "s", "print(1)", "script", connection: "work", bodyFormat: "pdf");
+
+        Assert.Equal(2, queued.Count);
+        Assert.Equal(MailBodyFormat.Markdown, queued[0].Payload.BodyFormat);
+        Assert.Equal(MailBodyFormat.Text, queued[1].Payload.BodyFormat);
+
+        // The same words in another format are another message, not a retry of the first.
+        Assert.NotEqual(queued[0].Key, queued[1].Key);
+
+        // And a Markdown send keeps exactly the key it had before OP2-306, so a retry across
+        // the deploy still joins the job already queued rather than sending a second copy.
+        var before = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"{work.Id}|a@example.com|s|print(1)|{file.Id}")))[..32];
+        Assert.Equal(before, queued[0].Key);
+        Assert.Contains("Nothing was sent", refused);
     }
 
     [Fact]

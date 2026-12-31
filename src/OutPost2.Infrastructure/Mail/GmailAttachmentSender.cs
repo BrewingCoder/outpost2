@@ -62,13 +62,9 @@ public sealed class GmailAttachmentSender(
                 files.Add(GmailMime.Attachment(a.FileName, a.ContentType, s));
             }
 
-            var html = mail.IsHtml
-                ? MarkdownToHtml.Render(mail.Body)
-                : "<div style=\"white-space:pre-wrap\">" + System.Net.WebUtility.HtmlEncode(mail.Body) + "</div>";
-
             var message = GmailMime.Compose(connection.AccountIdentifier,
                 mail.To.Select(MailService.ParseRecipient), mail.Cc.Select(MailService.ParseRecipient),
-                mail.Subject, html, mail.Importance, files);
+                mail.Subject, GmailMime.BodyOf(mail.Body, mail.Format), mail.Importance, files);
 
             // Composed in full before anything is sent, so a staged file that cannot be read
             // fails here — before the request, where failing is safe.

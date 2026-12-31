@@ -295,7 +295,10 @@ public sealed class CalendarService(
             payload["location"] = new { displayName = ev.Location };
 
         if (!string.IsNullOrWhiteSpace(ev.Body))
-            payload["body"] = new { contentType = "HTML", content = MarkdownToHtml.Render(ev.Body) };
+        {
+            var (contentType, content) = MailBody.ForGraph(ev.Body, ev.BodyFormat);
+            payload["body"] = new { contentType, content };
+        }
 
         if (ev.IsOnlineMeeting)
         {

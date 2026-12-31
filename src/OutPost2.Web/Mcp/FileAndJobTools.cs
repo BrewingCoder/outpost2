@@ -136,14 +136,16 @@ public sealed class FileAndJobTools(
     public async Task<string> SendWithAttachments(
         [Description("Recipient addresses, comma separated.")] string to,
         [Description("Subject line.")] string subject,
-        [Description("Body. Markdown is supported.")] string body,
+        [Description("Body. Markdown unless bodyFormat says otherwise.")] string body,
         [Description("Names of staged files to attach, comma separated, e.g. 'signed contract'.")] string attachments,
         [Description("Which connection to send from. Required when more than one could send.")] string? connection = null,
         [Description("CC addresses, comma separated.")] string? cc = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text — use it for source code, logs or anything whose spacing matters; 'html' sends your own HTML as given.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (MailTools.ImportanceProblem(importance, out var level) is { } bad) return bad;
+        if (MailTools.BodyFormatProblem(bodyFormat, out var format) is { } badFormat) return badFormat;
 
         var resolution = ConnectionResolver.Resolve(
             await connections.ListAsync(UserId, ct), Capabilities.MailSend, connection, isWrite: true);
@@ -182,12 +184,17 @@ public sealed class FileAndJobTools(
         // Importance is deliberately NOT part of the key (OP2-276). The same message asked
         // for again with only its importance changed must join the job already queued,
         // not put a second copy in front of every recipient.
-        var key = Fingerprint(c.Id, recipients, subject, body, found.Select(f => f.Id));
+        // The body format IS part of it, but only when it is not the default, so a Markdown
+        // send keeps the key it always had (OP2-306). The same words as text and as Markdown
+        // are two different messages, and asking again in the other format is how a caller
+        // corrects a garbled one.
+        var key = Fingerprint(c.Id, recipients, subject,
+            format == MailBodyFormat.Markdown ? body : $"{format}:{body}", found.Select(f => f.Id));
 
         var (job, existed) = await jobs.EnqueueAsync(
             UserId, JobKind.SendMail,
             $"{subject} to {string.Join(", ", recipients)}",
-            new SendMailPayload(c.Id, recipients, Split(cc), subject, body, found.Select(f => f.Id).ToList(), level),
+            new SendMailPayload(c.Id, recipients, Split(cc), subject, body, found.Select(f => f.Id).ToList(), level, format),
             key, c.Label, requiresApproval: false, ct);
 
         if (existed && job.IsTerminal) return Untrusted.Scrub(job.Spoken()) + ImportanceUnchanged(job.Payload, level);

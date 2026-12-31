@@ -95,8 +95,9 @@ public sealed class MailServiceRouter(IEnumerable<IMailProvider> providers) : IM
         Connection connection, string messageId, ReplyKind kind, string markdownBody,
         IReadOnlyList<string>? forwardTo = null, RecipientEdit? edit = null,
         MailImportance importance = MailImportance.Normal,
+        MailBodyFormat format = MailBodyFormat.Markdown,
         CancellationToken ct = default) =>
-        For(connection).SendReplyAsync(connection, messageId, kind, markdownBody, forwardTo, edit, importance, ct);
+        For(connection).SendReplyAsync(connection, messageId, kind, markdownBody, forwardTo, edit, importance, format, ct);
 
     public Task<ClearPreview> PreviewClearAsync(
         Connection connection, ClearTarget target, CancellationToken ct = default) =>

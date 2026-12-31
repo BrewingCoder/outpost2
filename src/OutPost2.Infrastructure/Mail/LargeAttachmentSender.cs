@@ -172,9 +172,7 @@ public sealed class LargeAttachmentSender(
             {
                 progress?.Report((0, "creating draft"));
 
-                var (contentType, content) = mail.IsHtml
-                    ? ("HTML", MarkdownToHtml.Render(mail.Body))
-                    : ("Text", mail.Body);
+                var (contentType, content) = MailBody.ForGraph(mail.Body, mail.Format);
 
                 var inline = new List<object>();
                 foreach (var a in small)
