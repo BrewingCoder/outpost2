@@ -28,7 +28,11 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<OutPost2.Web.Mcp.IItemIndex, OutPost2.Web.Mcp.ItemIndex>();
 builder.Services.AddSingleton<OutPost2.Web.Mcp.ISearchContinuations,
                               OutPost2.Web.Mcp.SearchContinuations>();
-builder.Services.AddMcpServer().WithHttpTransport().WithToolsFromAssembly();
+// Arguments in the wrong JSON shape (an object sent as JSON text, a number as text) are
+// repaired or refused by name before the SDK binds them, instead of failing as a generic
+// "An error occurred invoking ..." the caller cannot act on (OP2-357).
+builder.Services.AddMcpServer().WithHttpTransport().WithToolsFromAssembly()
+    .WithRequestFilters(f => f.AddCallToolFilter(OutPost2.Web.Mcp.ToolArgumentRepair.Filter));
 
 var gh = builder.Configuration.GetSection(GitHubOptions.SectionName).Get<GitHubOptions>()
          ?? new GitHubOptions();

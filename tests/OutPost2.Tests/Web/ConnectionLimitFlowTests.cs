@@ -517,6 +517,45 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
         Assert.Equal("Task", field.GetProperty("value").GetProperty("name").GetString());
     }
 
+    /// <summary>
+    /// OP2-357: a client with a stale or loose schema sends <c>fields</c> as JSON TEXT. That
+    /// used to fail in the SDK's binder as a generic "An error occurred invoking" the model
+    /// could not act on; it is now read as the object it plainly is.
+    /// </summary>
+    [SkippableFact]
+    public async Task Create_issue_takes_fields_sent_as_JSON_text_over_MCP()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (access, _, _) = await ConsentAsync("home");
+        using var mcp = await McpAsync(access);
+
+        var said = await mcp.CallAsync("create_issue",
+            new { project = "SYN", summary = "x", connection = "home", fields = "{\"type\": \"task\"}" });
+
+        Assert.Matches(@"^Created SYN-\d+ on home\.$", said);
+        var sent = JsonDocument.Parse(_factory.YouTrack.Created.Last()).RootElement;
+        var field = Assert.Single(sent.GetProperty("customFields").EnumerateArray());
+        Assert.Equal("Task", field.GetProperty("value").GetProperty("name").GetString());
+    }
+
+    [SkippableFact]
+    public async Task Create_issue_names_a_malformed_fields_argument_and_creates_nothing()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (access, _, _) = await ConsentAsync("home");
+        using var mcp = await McpAsync(access);
+        var before = _factory.YouTrack.Created.Count;
+
+        var said = await mcp.CallAsync("create_issue",
+            new { project = "SYN", summary = "x", connection = "home", fields = "Story Points = 2" });
+
+        Assert.StartsWith("ERROR: create_issue: the argument 'fields' was given as text, but it must be an object", said);
+        Assert.DoesNotContain("An error occurred", said);
+        Assert.Equal(before, _factory.YouTrack.Created.Count);
+    }
+
     [SkippableFact]
     public async Task An_unknown_name_and_an_out_of_limit_name_get_the_same_answer()
     {
