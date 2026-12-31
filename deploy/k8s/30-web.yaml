@@ -3,7 +3,9 @@
 # update. Restarts are a few seconds.
 #
 # __TAG__ is replaced by apply.sh with the git short SHA that was built and pushed, and
-# __REGISTRY__ and __PUBLIC_HOST__ with values from .env, so no lab address is committed.
+# __REGISTRY__, __PUBLIC_HOST__ and __VAULT_ADDR__ with values from .env, so no lab
+# address is committed. __SECRET_CHECKSUM__ is a hash of the generated secrets: the env
+# comes from secretRefs, so without it a changed .env would never roll the pod.
 # A floating :latest would make "which commit is serving?" unanswerable, which is the
 # question every deploy investigation starts with.
 apiVersion: v1
@@ -35,6 +37,8 @@ spec:
     metadata:
       labels:
         app: outpost2-web
+      annotations:
+        outpost2/secret-checksum: "__SECRET_CHECKSUM__"
     spec:
       containers:
         - name: web
@@ -75,7 +79,7 @@ spec:
             # secret at all and is strictly better, but creating one needs a Vault root
             # token, which is escrowed off this machine. Tracked as follow-up.
             - name: OutPost2__Vault__Address
-              value: "https://keyvault-active.keyvault.svc:8200"
+              value: "__VAULT_ADDR__"
             - name: OutPost2__Vault__AuthMethod
               value: "AppRole"
             - name: OutPost2__Vault__CaCertPath

@@ -1,9 +1,17 @@
 # Deploying OutPost2 to the lab cluster
 
 ```sh
-./deploy/k8s/apply.sh              # build, push, apply, wait
-./deploy/k8s/apply.sh --no-build   # config-only change
+./deploy/k8s/apply.sh                       # build, push, apply, wait
+./deploy/k8s/apply.sh --no-build            # config-only change; the image must already be pushed
+./deploy/k8s/apply.sh --render-only out/    # validate + render into out/, touch nothing
+./deploy/k8s/apply.sh --render-only out/ --tag <running tag> && kubectl diff -f out/
 ```
+
+Every required `.env` variable is checked before anything is built or applied, every
+manifest is rendered and checked for leftover `__PLACEHOLDER__`s before the first
+`kubectl apply`, and `--no-build` refuses to run if the tag is not in the registry
+(the Deployment is `Recreate`, so a bad tag means nothing serving). The pod template
+carries a checksum of the generated secrets, so a changed `.env` rolls the pod.
 
 ## Why this exists
 
@@ -12,9 +20,8 @@ host rebooted, the dev-mode Vault came back empty, and all seven stored credenti
 became permanently undecryptable. The compose Vault is persistent now, but it is still
 one auto-unseal key sitting beside the data it unseals, with no backup.
 
-The cluster's `keyvault` namespace is three Raft nodes, 5-share Shamir with an unsealer
-sidecar, and a snapshot CronJob to NFS every night at 03:15 with 14-day retention. That
-is the difference this move buys.
+The cluster runs an HA Vault with transit enabled, reachable from the cluster, and
+backed up on a schedule. That is the difference this move buys.
 
 The hybrid — compose app, cluster Vault — was built first and does not work: Docker
 Desktop containers on the workstation have no route to the lab LAN at all, not even
@@ -29,12 +36,12 @@ In-cluster there is no such problem.
 | namespace | `outpost2` |
 | database | Postgres 17 StatefulSet, `$OP2_STORAGE_CLASS` (NFS) RWO, 10Gi |
 | object store | Garage, single node, buckets `op2-staging` and `op2-attachments` |
-| KEK | `keyvault-active.keyvault.svc:8200`, transit mount `op2-transit`, key `op2-kek` |
+| KEK | `$OP2_K8S_VAULT_ADDR`, transit mount `op2-transit`, key `op2-kek` |
 | LAN | `http://$OP2_LAN_HOST` |
 | public | `https://$OP2_PUBLIC_HOST`, via the cluster's cloudflared |
 
 Nothing secret is committed. `apply.sh` builds every secret from `.env` (gitignored) and
-from the cluster's own `keyvault-tls` — **this repo is public.**
+from the cluster's own Vault TLS secret (`$OP2_K8S_VAULT_TLS_SECRET`) — **this repo is public.**
 
 ## Moving the public hostname
 
@@ -51,7 +58,7 @@ app edit, no Google portal round trip, no GitHub app edit.
   at all and is strictly better. Creating one needs a Vault root token, which is escrowed
   off this machine, so the AppRole that already exists is used instead.
 - **Postgres has no backup here.** The volume is on NFS, which is better than the
-  workstation, but nothing dumps it on a schedule the way `keyvault-snapshot` does.
+  workstation, but nothing dumps it on a schedule the way the cluster Vault is snapshotted.
 - **Credentials must be re-consented after the move.** The KEK in the cluster is not the
   one the compose stack now holds, so anything encrypted against the local Vault does not
   travel. Reconnect once, on this side, and not before.
