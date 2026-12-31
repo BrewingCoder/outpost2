@@ -51,6 +51,9 @@ public sealed class ListMailFolderTests
         /// <summary>Folder ids and well-known names Graph answers 404 for.</summary>
         public HashSet<string> GraphMissing { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>An account with no Exchange Online mailbox: every folder read is a 404 about the mailbox.</summary>
+        public bool NoMailbox { get; set; }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
         {
             var uri = r.RequestUri!;
@@ -74,6 +77,9 @@ public sealed class ListMailFolderTests
             if (url.StartsWith(prefix) && url.Contains("/messages"))
             {
                 var folder = url[prefix.Length..url.IndexOf("/messages", StringComparison.Ordinal)];
+                if (NoMailbox)
+                    return Status(HttpStatusCode.NotFound,
+                        """{"error":{"code":"MailboxNotEnabledForRESTAPI","message":"The mailbox is either inactive, soft-deleted, or is hosted on-premise."}}""");
                 if (GraphMissing.Contains(folder))
                     return Status(HttpStatusCode.NotFound,
                         """{"error":{"code":"ErrorItemNotFound","message":"The specified object was not found in the store."}}""");
@@ -405,6 +411,24 @@ public sealed class ListMailFolderTests
         Assert.Contains("list_folders", said);
         Assert.DoesNotContain(wire.Graph, u => u.Contains("mailFolders/inbox"));
         Assert.DoesNotContain("404", said);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("sentitems")]
+    public async Task A_404_about_the_mailbox_is_not_called_a_missing_folder(string? folder)
+    {
+        // MailboxNotEnabledForRESTAPI is a 404 too, for the Inbox as much as anything else.
+        // "No folder called inbox" would send the caller to list_folders for nothing.
+        var (tools, wire) = Build();
+        wire.NoMailbox = true;
+
+        var said = await List(tools, folder is null
+            ? """{"connection":"work"}"""
+            : $$"""{"connection":"work","folder":"{{folder}}"}""");
+
+        Assert.DoesNotContain("No folder called", said);
+        Assert.Contains("work", said);
     }
 
     [Fact]

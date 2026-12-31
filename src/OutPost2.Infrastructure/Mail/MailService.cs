@@ -211,10 +211,19 @@ public sealed class MailService(
         // mailbox lacks (not every mailbox has an Archive). Said as itself, so the tool can
         // refuse by name rather than surface "404 (Not Found)" — or, worse, try another folder
         // (OP2-300). A malformed id is the same answer from the caller's side.
-        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound
-            || (resp.StatusCode == System.Net.HttpStatusCode.BadRequest
-                && (await resp.Content.ReadAsStringAsync(ct)).Contains("ErrorInvalidIdMalformed", StringComparison.Ordinal)))
-            throw new MailFolderNotFoundException(folder);
+        //
+        // A 404 about the mailbox itself is not about the folder: an account with no
+        // Exchange Online mailbox answers MailboxNotEnabledForRESTAPI for the Inbox too, and
+        // "there is no folder inbox" would send the caller looking in the wrong place.
+        if (resp.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.BadRequest)
+        {
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            var folderMissing = resp.StatusCode == System.Net.HttpStatusCode.NotFound
+                ? !body.Contains("MailboxNotEnabledForRESTAPI", StringComparison.Ordinal)
+                  && !body.Contains("ResourceNotFound", StringComparison.Ordinal)
+                : body.Contains("ErrorInvalidIdMalformed", StringComparison.Ordinal);
+            if (folderMissing) throw new MailFolderNotFoundException(folder);
+        }
 
         await EnsureAsync(resp, connection, "could not list the messages", ct);
         var page = await resp.Content.ReadFromJsonAsync<GraphList<GraphMessage>>(ct);
