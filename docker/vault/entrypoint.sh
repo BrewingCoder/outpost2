@@ -41,9 +41,43 @@ fi
 mkdir -p "$INIT_DIR"
 chmod 700 "$INIT_DIR" 2>/dev/null || true
 
+# PID 1 here is this script, not Vault, so `docker stop` / a pod's SIGTERM lands on us.
+# It has to be forwarded AND waited for: exiting as soon as the signal arrives tears the
+# container down while Vault is still flushing, and the kernel SIGKILLs it mid-shutdown.
+# `wait` returns early whenever a trapped signal arrives, so one `wait` is not enough -
+# loop until the child is really gone. The same path runs on any other exit, including
+# a `set -e` failure during provisioning, so Vault is never left to be killed outright.
+SERVER_PID=""
+vault_rc=0
+stop_vault() {
+  [ -n "$SERVER_PID" ] || return 0
+  kill -TERM "$SERVER_PID" 2>/dev/null || true
+  vault_rc=0
+  while kill -0 "$SERVER_PID" 2>/dev/null; do
+    set +e
+    wait "$SERVER_PID"
+    vault_rc=$?
+    set -e
+  done
+  SERVER_PID=""
+  echo "vault-boot: Vault has exited (status ${vault_rc})."
+}
+on_signal() {
+  trap '' INT TERM
+  echo "vault-boot: signal received, stopping Vault."
+  stop_vault
+  exit "$vault_rc"
+}
+die() {
+  echo "vault-boot: $*" >&2
+  stop_vault
+  exit 1
+}
+trap on_signal INT TERM
+trap stop_vault EXIT
+
 vault server -config="$CONFIG" &
 SERVER_PID=$!
-trap 'kill -TERM "$SERVER_PID" 2>/dev/null || true' INT TERM
 
 # `vault status` exits 0 unsealed, 2 sealed, and something else while the listener is not
 # up yet. Both 0 and 2 mean it is answering, which is all we are waiting for here.
@@ -60,9 +94,7 @@ while [ "$tries" -lt 60 ]; do
 done
 
 if [ "$listening" -ne 1 ]; then
-  echo "vault-boot: Vault did not start listening within 60s." >&2
-  kill -TERM "$SERVER_PID" 2>/dev/null || true
-  exit 1
+  die "Vault did not start listening within 60s."
 fi
 
 # `vault status` is non-zero while sealed, so it can never gate an `if` directly.
@@ -72,20 +104,42 @@ status_field() {
   set -e
 }
 
+INIT_OUT="$INIT_DIR/init.out"
+
+# Pulls one string out of `vault operator init -format=json`. The image has no jq, so the
+# JSON is flattened to a single line and matched with sed; neither value can contain a
+# double quote (base64 and a token).
+init_field() {
+  tr -d ' \t\r\n' < "$INIT_OUT" | sed -n "s/.*$1.*/\\1/p"
+}
+
 if [ "$(status_field Initialized)" != "true" ]; then
   echo "vault-boot: first boot, initialising."
-  vault operator init -key-shares=1 -key-threshold=1 > "$INIT_DIR/init.out"
-  awk '/^Unseal Key 1:/      { print $4 }' "$INIT_DIR/init.out" > "$UNSEAL_FILE"
-  awk '/^Initial Root Token:/{ print $4 }' "$INIT_DIR/init.out" > "$ROOT_FILE"
-  rm -f "$INIT_DIR/init.out"
-  chmod 600 "$UNSEAL_FILE" "$ROOT_FILE" 2>/dev/null || true
+  # init.out is the ONLY copy of the unseal key until both files below are proven good.
+  # It is removed last, and never if anything before that failed: losing it with the key
+  # files empty leaves an initialised Vault nobody can ever unseal.
+  ( umask 077; vault operator init -key-shares=1 -key-threshold=1 -format=json > "$INIT_OUT" ) \
+    || die "vault operator init failed; $INIT_OUT kept as written."
+  ( umask 077
+    init_field '"unseal_keys_b64":\["\([^"]*\)"' > "$UNSEAL_FILE.new"
+    init_field '"root_token":"\([^"]*\)"'         > "$ROOT_FILE.new" )
+  if [ ! -s "$UNSEAL_FILE.new" ] || [ ! -s "$ROOT_FILE.new" ]; then
+    die "could not parse the unseal key and root token out of $INIT_OUT. It has been KEPT - it holds the only copy of the unseal key."
+  fi
+  mv -f "$UNSEAL_FILE.new" "$UNSEAL_FILE"
+  mv -f "$ROOT_FILE.new" "$ROOT_FILE"
+  if [ -s "$UNSEAL_FILE" ] && [ -s "$ROOT_FILE" ]; then
+    rm -f "$INIT_OUT"
+  else
+    die "the key files did not survive being written. $INIT_OUT has been KEPT."
+  fi
 fi
 
 if [ ! -s "$UNSEAL_FILE" ] || [ ! -s "$ROOT_FILE" ]; then
-  echo "vault-boot: Vault is initialised but $INIT_DIR has no keys. The data volume and" >&2
-  echo "vault-boot: the init volume have come apart; this cannot be recovered here." >&2
-  kill -TERM "$SERVER_PID" 2>/dev/null || true
-  exit 1
+  if [ -s "$INIT_OUT" ]; then
+    die "Vault is initialised but $INIT_DIR has no key files. $INIT_OUT is still there and holds the keys from the first boot; recover them from it by hand."
+  fi
+  die "Vault is initialised but $INIT_DIR has no keys. The data volume and the init volume have come apart; this cannot be recovered here."
 fi
 
 if [ "$(status_field Sealed)" = "true" ]; then
@@ -128,4 +182,11 @@ fi
 unset VAULT_TOKEN
 echo "vault-boot: ready - ${MOUNT}/keys/${KEY} unsealed and reachable."
 
+# Only reached when Vault exits on its own; a signal goes through on_signal instead.
+set +e
 wait "$SERVER_PID"
+rc=$?
+set -e
+SERVER_PID=""
+echo "vault-boot: Vault exited by itself (status ${rc})." >&2
+exit "$rc"
