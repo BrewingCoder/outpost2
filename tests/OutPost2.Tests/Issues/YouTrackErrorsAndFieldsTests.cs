@@ -619,4 +619,173 @@ public sealed class YouTrackErrorsAndFieldsTests
         Assert.StartsWith("YouTrack refused the request for SYN's field definitions (HTTP 403)", said);
         Assert.Empty(http.Creates);
     }
+
+    // ── OP2-366: a refused command names the field's real values ────────────
+
+    /// <summary>A state value as YouTrack's StateBundle reports it, with isResolved.</summary>
+    private static string States(params (string Name, bool Resolved, bool Archived)[] values) =>
+        "{\"values\":[" + string.Join(",", values.Select(v =>
+            $"{{\"name\":\"{v.Name}\",\"archived\":{(v.Archived ? "true" : "false")},\"isResolved\":{(v.Resolved ? "true" : "false")}}}")) + "]}";
+
+    private static readonly string CommandFieldDefinitions = "[" + string.Join(",",
+        Def("EnumProjectCustomField", "Priority", "enum[1]", false, """[{"name":"Normal"}]""", Values("Normal", "Critical")),
+        Def("StateProjectCustomField", "State", "state[1]", false, """[{"name":"Submitted"}]""",
+            States(("Submitted", false, false), ("Open", false, false), ("In Progress", false, false),
+                   ("Fixed", true, false), ("Won't fix", true, false), ("Retired", true, true))),
+        Def("UserProjectCustomField", "Assignee", "user[1]", true, "[]",
+            """{"aggregatedUsers":[{"login":"jane.doe","fullName":"Jane Doe"}]}"""),
+        Def("VersionProjectCustomField", "Fix versions", "version[*]", true, "[]", Values("1.0", "2.0"))) + "]";
+
+    /// <summary>
+    /// A YouTrack whose issues all belong to SYN, whose fields are <paramref name="fields"/>,
+    /// and which refuses every command with <paramref name="refusal"/>.
+    /// </summary>
+    private static Func<Req, HttpResponseMessage?> RefusesCommands(
+        string refusal, HttpStatusCode status = HttpStatusCode.BadRequest, string? fields = null) => r =>
+    {
+        if (r.Path == "/api/commands") return Json(refusal, status);
+        if (r.Method == HttpMethod.Get && r.Path.StartsWith("/api/issues/"))
+            return Json($$"""{"project":{"id":"{{ProjectId}}","shortName":"SYN","name":"Synthetic","$type":"Project"},"$type":"Issue"}""");
+        if (r.Path == $"/api/admin/projects/{ProjectId}/customFields") return Json(fields ?? CommandFieldDefinitions);
+        return null;
+    };
+
+    private static string Error(string description) =>
+        "{\"error\":\"bad_request\",\"error_description\":\"" + description + "\"}";
+
+    [Fact]
+    public async Task A_refused_state_lists_the_states_with_the_resolving_ones_apart()
+    {
+        var (tools, http) = Tools(RefusesCommands(Error("State expected: Closed")));
+
+        var said = await tools.UpdateIssue("SYN-3", "State Closed");
+
+        Assert.Equal("YouTrack refused the command on SYN-3 (HTTP 400). YouTrack said: \"State expected: Closed\". "
+                     + "State takes one of: Submitted, Open, In Progress; or, to resolve (close) the issue: Fixed, Won't fix. "
+                     + "A value with spaces goes in braces, e.g. \"State {In Progress}\". "
+                     + "Call update_issue again with one of these values. Nothing was changed.", said);
+
+        // Archived values are not offered, and the command was sent once and never retried.
+        Assert.DoesNotContain("Retired", said);
+        Assert.Single(http.Requests, r => r.Method == HttpMethod.Post);
+    }
+
+    [Fact]
+    public async Task Only_the_field_YouTrack_names_is_listed()
+    {
+        var (tools, _) = Tools(RefusesCommands(Error("Priority expected: Urgent")));
+
+        var said = await tools.UpdateIssue("SYN-3", "State Fixed Priority Urgent");
+
+        Assert.Contains("YouTrack said: \"Priority expected: Urgent\". Priority takes one of: Normal, Critical. "
+                        + "Call update_issue again with one of these values.", said);
+        Assert.DoesNotContain("Submitted", said);
+    }
+
+    [Fact]
+    public async Task A_field_name_with_spaces_is_matched_whole()
+    {
+        var (tools, _) = Tools(RefusesCommands(Error("Fix versions expected: 3.0")));
+
+        var said = await tools.UpdateIssue("SYN-3", "Fix versions 3.0");
+
+        Assert.Contains("Fix versions takes one of (several allowed, comma separated): 1.0, 2.0.", said);
+    }
+
+    [Fact]
+    public async Task When_YouTrack_names_no_field_the_one_the_command_names_is_listed()
+    {
+        var (tools, _) = Tools(RefusesCommands(Error("Command could not be applied")));
+
+        var said = await tools.UpdateIssue("SYN-3", "priority urgent");
+
+        Assert.Contains("YouTrack said: \"Command could not be applied\". Priority takes one of: Normal, Critical.", said);
+        Assert.DoesNotContain("not clear", said);
+    }
+
+    [Fact]
+    public async Task A_bare_value_YouTrack_does_not_know_lists_every_list_field_as_a_guess()
+    {
+        var (tools, _) = Tools(RefusesCommands(Error("Unknown command: Closed")));
+
+        var said = await tools.UpdateIssue("SYN-3", "Closed");
+
+        Assert.Contains("YouTrack said: \"Unknown command: Closed\". It is not clear which field the command meant; "
+                        + "the list fields of SYN take: Priority: one of: Normal, Critical; "
+                        + "State: one of: Submitted, Open, In Progress; or, to resolve (close) the issue: Fixed, Won't fix; "
+                        + "Fix versions: one of (several allowed, comma separated): 1.0, 2.0.", said);
+        Assert.Contains("A command names the field and then the value, e.g. \"Priority Normal\".", said);
+        Assert.DoesNotContain("jane.doe", said);
+        Assert.EndsWith("Nothing was changed.", said);
+    }
+
+    [Fact]
+    public async Task A_workflow_with_no_resolving_state_says_so()
+    {
+        var fields = "[" + Def("StateProjectCustomField", "State", "state[1]", false, "[]",
+            States(("New", false, false), ("Doing", false, false))) + "]";
+        var (tools, _) = Tools(RefusesCommands(Error("State expected: Done"), fields: fields));
+
+        var said = await tools.UpdateIssue("SYN-3", "State Done");
+
+        Assert.Contains("State takes one of: New, Doing (none of these resolves the issue).", said);
+    }
+
+    [Fact]
+    public async Task The_fields_come_from_the_issues_own_project_not_the_keys_prefix()
+    {
+        // A project renamed from OLD to SYN still answers to OLD-9; the prefix names nothing.
+        var (tools, http) = Tools(RefusesCommands(Error("State expected: Closed")));
+
+        var said = await tools.UpdateIssue("OLD-9", "State Closed");
+
+        Assert.Contains("State takes one of: Submitted", said);
+        Assert.Contains(http.Requests, r => r.Path == "/api/issues/OLD-9" && r.Query.Contains("project(id,shortName"));
+        Assert.DoesNotContain(http.Requests, r => r.Path == "/api/admin/projects");
+    }
+
+    [Fact]
+    public async Task A_refusal_about_access_reads_no_fields()
+    {
+        var (tools, http) = Tools(RefusesCommands(Error("You have no permission to update the issue"), HttpStatusCode.Forbidden));
+
+        var said = await tools.UpdateIssue("SYN-3", "State Closed");
+
+        Assert.Equal("YouTrack refused the command on SYN-3 (HTTP 403): this connection is not allowed to do that. "
+                     + "YouTrack said: \"You have no permission to update the issue\". Nothing was changed.", said);
+        Assert.False(http.AskedForFields);
+    }
+
+    [Fact]
+    public async Task Unreadable_field_definitions_leave_YouTracks_reason_alone()
+    {
+        var (tools, _) = Tools(r => r.Path.EndsWith("/customFields")
+            ? Text("<html>sign in</html>", HttpStatusCode.OK)
+            : RefusesCommands(Error("State expected: Closed"))(r));
+
+        var said = await tools.UpdateIssue("SYN-3", "State Closed");
+
+        Assert.Equal("YouTrack refused the command on SYN-3 (HTTP 400). YouTrack said: \"State expected: Closed\". "
+                     + "Nothing was changed.", said);
+    }
+
+    [Fact]
+    public async Task List_projects_marks_which_states_resolve_an_issue()
+    {
+        var (tools, http) = Tools(r => r.Path.EndsWith("/customFields") ? Json(CommandFieldDefinitions) : null);
+
+        var said = await tools.ListProjects(project: "SYN");
+
+        Assert.Contains("- State (required, defaults to Submitted): one of: Submitted, Open, In Progress; "
+                        + "or, to resolve (close) the issue: Fixed, Won't fix", said);
+        Assert.Contains(http.Requests, r => r.Path.EndsWith("/customFields") && r.Query.Contains("values(name,archived,isResolved)"));
+    }
+
+    [Fact]
+    public void Without_isResolved_a_state_is_listed_plainly_rather_than_called_unresolvable()
+    {
+        var f = new ProjectField("State", "State", false, false, [], [new("Open"), new("Fixed")]);
+
+        Assert.Equal("one of: Open, Fixed", f.Accepts());
+    }
 }
