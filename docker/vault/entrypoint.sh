@@ -62,6 +62,7 @@ stop_vault() {
   SERVER_PID=""
   echo "vault-boot: Vault has exited (status ${vault_rc})."
 }
+# shellcheck disable=SC2329 # invoked by the trap below
 on_signal() {
   trap '' INT TERM
   echo "vault-boot: signal received, stopping Vault."
