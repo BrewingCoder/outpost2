@@ -205,7 +205,19 @@ public sealed class MailService(
 
         if (unreadOnly) q += "&$filter=isRead eq false";
 
-        var page = await http.GetFromJsonAsync<GraphList<GraphMessage>>(q, ct);
+        using var resp = await http.GetAsync(q, ct);
+
+        // A folder Graph does not have: an id that is wrong or gone, or a well-known name this
+        // mailbox lacks (not every mailbox has an Archive). Said as itself, so the tool can
+        // refuse by name rather than surface "404 (Not Found)" — or, worse, try another folder
+        // (OP2-300). A malformed id is the same answer from the caller's side.
+        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound
+            || (resp.StatusCode == System.Net.HttpStatusCode.BadRequest
+                && (await resp.Content.ReadAsStringAsync(ct)).Contains("ErrorInvalidIdMalformed", StringComparison.Ordinal)))
+            throw new MailFolderNotFoundException(folder);
+
+        await EnsureAsync(resp, connection, "could not list the messages", ct);
+        var page = await resp.Content.ReadFromJsonAsync<GraphList<GraphMessage>>(ct);
         return (page?.Value ?? []).Select(m => m.ToSummary(connection.Label)).ToList();
     }
 
@@ -1659,6 +1671,16 @@ public interface IMicrosoftConnectionServiceAccessor
 }
 
 public class MailException(string message) : Exception(message);
+
+/// <summary>
+/// The provider has no folder by that name or id (OP2-300). Its own type so that a read can
+/// refuse naming the folder, instead of reporting a bare HTTP status or listing something else.
+/// </summary>
+public sealed class MailFolderNotFoundException(string folder)
+    : MailException($"There is no folder \"{folder}\" in this mailbox. list_folders shows the ones it has.")
+{
+    public string Folder { get; } = folder;
+}
 
 /// <summary>
 /// Microsoft is rate-limiting this mailbox (OP2-238).

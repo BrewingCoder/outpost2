@@ -79,17 +79,25 @@ public sealed partial class MailTools(
     }
 
     [McpServerTool(Name = "list_mail", ReadOnly = true, OpenWorld = true)]
-    [Description("List recent messages. Omit 'connection' to use the default mailbox, or pass 'all' to check every mailbox at once. Each result carries a handle in square brackets — pass that to read or act on it.")]
+    [Description("List recent messages in a folder — the Inbox unless 'folder' says otherwise, so Sent Items, Drafts or any folder from list_folders can be listed too. Omit 'connection' to use the default mailbox, or pass 'all' to check every mailbox at once. Each result carries a handle in square brackets — pass that to read or act on it.")]
     public async Task<string> ListMail(
         [Description("Connection name such as 'work' or 'home'. Use 'all' for every mailbox. Omit only if a default mailbox has been set.")] string? connection,
+        [Description("Which folder to list. Omit for the Inbox. A standard name — 'inbox', 'sentitems' (or 'sent'), 'drafts', 'deleteditems' (or 'trash'), 'archive', 'junkemail' (or 'spam') — or a folder name or path exactly as list_folders shows it, such as 'Sent Items' or 'Clients/Acme'. On Gmail, a label name. A folder that cannot be found is refused, never swapped for the Inbox.")] string? folder = null,
         [Description("Only unread messages.")] bool unreadOnly = false,
         [Description("How many to return, per mailbox.")] int count = 10,
+        [Description("Same as count, for callers that say limit. If given, it wins.")] int? limit = null,
         CancellationToken ct = default)
     {
         var resolution = ConnectionResolver.Resolve(
             await connections.ListAsync(UserId, ct), Capabilities.MailRead, connection, isWrite: false);
 
         if (!resolution.IsActionable) return resolution.SpokenSummary;
+
+        // OP2-300: this tool used to take neither a folder nor a limit. An argument a tool
+        // does not declare is dropped before the handler runs, so folder="Sent Items" and
+        // limit=3 vanished and the Inbox's ten newest came back as if they had been asked for.
+        var wanted = Math.Clamp(limit ?? count, 1, 50);
+        var asked = string.IsNullOrWhiteSpace(folder) ? null : folder.Trim();
 
         // Fan out in parallel. One slow or throttled tenant must not stall the whole turn —
         // a partial answer now beats a complete answer after the conversation has moved on.
@@ -99,25 +107,59 @@ public sealed partial class MailTools(
         // back the results in order and costs nothing.
         var results = await Task.WhenAll(resolution.Connections.Select(async c =>
         {
+            var where = asked is null ? Spoken("inbox", c.Provider) : Spoken(asked, c.Provider);
             try
             {
-                var items = await mail.ListAsync(c, "inbox", Math.Clamp(count, 1, 50), unreadOnly, ct);
-                return (c.Label, Items: items, Error: (string?)null);
+                // Folder names are per-mailbox, so the name becomes an id inside the fan-out:
+                // "Receipts" can exist in one connection and not another, and a folder that
+                // is missing is reported for THAT mailbox rather than failing them all.
+                var folderId = "inbox";
+                if (asked is not null)
+                {
+                    var folders = WellKnown(asked) is null
+                        ? await mail.ListFoldersAsync(c, ct)
+                        : [];
+                    var scope = ReadScope(folders, asked, c.Label, c.Provider);
+                    if (scope.Problem is not null)
+                        return (c.Label, Where: where, Items: (IReadOnlyList<MailSummary>)[],
+                                Error: (string?)null, Problem: scope.Problem);
+                    (folderId, where) = (scope.Id!, scope.Spoken);
+                }
+
+                var items = await mail.ListAsync(c, folderId, wanted, unreadOnly, ct);
+                return (c.Label, Where: where, Items: items, Error: (string?)null, Problem: (string?)null);
+            }
+            catch (MailFolderNotFoundException)
+            {
+                // Resolved here, refused by the provider: an id we passed through, or a
+                // standard folder this mailbox happens not to have (not every one has an
+                // Archive). Still a refusal, never a quiet swap for the Inbox.
+                return (c.Label, Where: where, Items: (IReadOnlyList<MailSummary>)[], Error: (string?)null,
+                        Problem: NoFolderToRead(c.Label, asked, [], c.Provider));
             }
             catch (MailAuthRequiredException)
             {
-                return (c.Label, Items: (IReadOnlyList<MailSummary>)[], Error: "needs re-authorising");
+                return (c.Label, Where: where, Items: (IReadOnlyList<MailSummary>)[],
+                        Error: "needs re-authorising", Problem: (string?)null);
             }
             catch (Exception ex)
             {
-                return (c.Label, Items: (IReadOnlyList<MailSummary>)[], Error: Untrusted.Scrub(ex.Message));
+                return (c.Label, Where: where, Items: (IReadOnlyList<MailSummary>)[],
+                        Error: Untrusted.Scrub(ex.Message), Problem: (string?)null);
             }
         }));
+
+        var problems = results.Where(r => r.Problem is not null).Select(r => r.Problem!).ToList();
+
+        // Every mailbox refused the folder: there is no listing to give, and the refusal is
+        // the answer. Nothing from any Inbox is substituted for it.
+        if (problems.Count == results.Length)
+            return string.Join("\n", problems);
 
         var ordered = results
             .SelectMany(r => r.Items.Select(i => (r.Label, Item: i)))
             .OrderByDescending(x => x.Item.ReceivedAt)
-            .Take(Math.Clamp(count, 1, 50) * Math.Max(1, resolution.Connections.Count))
+            .Take(wanted * Math.Max(1, resolution.Connections.Count))
             .ToList();
 
         var refs = index.Remember(UserId,
@@ -126,19 +168,27 @@ public sealed partial class MailTools(
         var zones = await ZonesAsync(
             resolution.Connections.Where(c => ordered.Any(x => x.Label == c.Label)), ct);
 
+        // Said back every time, Inbox included. The folder not being echoed is what let
+        // OP2-300 pass for an answer: ten Inbox messages under a bare "10 messages:" looked
+        // exactly like ten Sent Items.
+        var places = results.Where(r => r.Problem is null).Select(r => r.Where).Distinct().ToList();
+        var scopeText = places.Count == 1
+            ? $" in {Untrusted.Scrub(places[0])}"
+            : $" in {(asked is null ? "the Inbox" : Spoken(asked))}";
+
         var sb = new StringBuilder();
         if (ordered.Count == 0)
         {
             // The same distinction search_mail needs (OP2-239): "no messages" is a claim
             // about the mailbox, and a mailbox that threw was not looked at.
             sb.AppendLine(Empty(
-                unreadOnly ? "Nothing unread." : "No messages.",
-                results.Length,
+                unreadOnly ? $"Nothing unread{scopeText}." : $"No messages{scopeText}.",
+                results.Length - problems.Count,
                 [.. results.Where(r => r.Error is not null).Select(r => (r.Label, r.Error!))]));
         }
         else
         {
-            sb.AppendLine($"{ordered.Count} message{(ordered.Count == 1 ? "" : "s")}:");
+            sb.AppendLine($"{ordered.Count} message{(ordered.Count == 1 ? "" : "s")}{scopeText}:");
             for (var n = 0; n < ordered.Count; n++)
             {
                 var (label, m) = ordered[n];
@@ -161,6 +211,8 @@ public sealed partial class MailTools(
         if (ordered.Count > 0)
             foreach (var bad in results.Where(r => r.Error is not null))
                 sb.AppendLine($"Note: {bad.Label} {bad.Error}.");
+        foreach (var p in problems)
+            sb.AppendLine($"Note: {p}");
         foreach (var d in resolution.Degraded)
             sb.AppendLine($"Note: {d.Label} is unavailable ({d.State}).");
 
@@ -353,32 +405,32 @@ public sealed partial class MailTools(
                     // "Receipts" may exist in one connection and not another, and a scope
                     // that is missing must be reported for THAT mailbox rather than
                     // failing the whole answer.
-                    folderId = WellKnown(folder);
-                    if (folderId is null)
-                    {
-                        var scoped = Matches(folders, folder);
+                    //
+                    // The same resolution list_mail uses (OP2-300), so "sentitems", a
+                    // Graph id or a well-known name such as "outbox" mean the same to both.
+                    // "No such folder" would be a lie for a name that matches several, and
+                    // scoping a search to an arbitrary one of them reads as a clean empty
+                    // answer about the wrong folder, so both cases refuse.
+                    var scope = ReadScope(folders, folder, c.Label, c.Provider);
+                    if (scope.Problem is not null)
+                        return (c.Label, Items: (IReadOnlyList<MailSummary>)[], More: false,
+                                Next: (string?)null, Folders: folders, Error: (string?)null,
+                                Problem: scope.Problem);
 
-                        // "No such folder" would be a lie for a name that matches several,
-                        // and scoping a search to an arbitrary one of them reads as a clean
-                        // empty answer about the wrong folder.
-                        if (scoped.Count != 1)
-                            return (c.Label, Items: (IReadOnlyList<MailSummary>)[], More: false,
-                                    Next: (string?)null, Folders: folders,
-                                    Error: scoped.Count == 0
-                                        ? $"has no folder called \"{folder}\""
-                                        : $"has {scoped.Count} folders called \"{folder}\" "
-                                          + $"({Untrusted.Scrub(string.Join(", ", scoped.Select(f => f.Path)))}) "
-                                          + "— say the full path");
-
-                        folderId = scoped[0].Id;
-                    }
+                    folderId = scope.Id;
                 }
 
                 var hits = await (searched ?? mail.SearchAsync(
                     c, query, wanted, folderId, resume?.Next.GetValueOrDefault(c.Label), ct));
 
                 return (c.Label, hits.Items, hits.More, Next: hits.Continuation,
-                        Folders: folders, Error: (string?)null);
+                        Folders: folders, Error: (string?)null, Problem: (string?)null);
+            }
+            catch (MailFolderNotFoundException)
+            {
+                return (c.Label, Items: (IReadOnlyList<MailSummary>)[], More: false,
+                        Next: (string?)null, Folders: (IReadOnlyList<MailFolder>)[], Error: (string?)null,
+                        Problem: NoFolderToRead(c.Label, folder, [], c.Provider));
             }
             // The comment that used to stand here said these were "reported below via
             // Degraded/empty". They were not: a mailbox that threw was indistinguishable
@@ -389,13 +441,13 @@ public sealed partial class MailTools(
             {
                 return (c.Label, Items: (IReadOnlyList<MailSummary>)[], More: false,
                         Next: (string?)null, Folders: (IReadOnlyList<MailFolder>)[],
-                        Error: "needs re-authorising");
+                        Error: "needs re-authorising", Problem: (string?)null);
             }
             catch (Exception ex)
             {
                 return (c.Label, Items: (IReadOnlyList<MailSummary>)[], More: false,
                         Next: (string?)null, Folders: (IReadOnlyList<MailFolder>)[],
-                        Error: Untrusted.Scrub(ex.Message));
+                        Error: Untrusted.Scrub(ex.Message), Problem: (string?)null);
             }
         }));
 
@@ -416,10 +468,18 @@ public sealed partial class MailTools(
             .Select(r => (r.Label, Error: r.Error!))
             .ToList();
 
+        var problems = perConnection.Where(r => r.Problem is not null).Select(r => r.Problem!).ToList();
+
+        // Every mailbox refused the folder, so nothing was searched: say that, rather than
+        // "nothing found", which is a claim about a folder nobody looked in (OP2-300).
+        if (problems.Count == perConnection.Length)
+            return string.Join("\n", problems);
+
         var scope = folder is null ? "" : $" in {Spoken(folder)}";
 
         if (found.Count == 0)
-            return Empty($"Nothing found for \"{query}\"{scope}.", searching.Count, failed);
+            return Empty($"Nothing found for \"{query}\"{scope}.", searching.Count - problems.Count, failed)
+                 + string.Concat(problems.Select(p => $"\nNote: {p}"));
 
         var ordered = found.OrderByDescending(x => x.Item.ReceivedAt).ToList();
         var refs = index.Remember(UserId,
@@ -480,6 +540,8 @@ public sealed partial class MailTools(
         // nothing else", which is the one thing it is not entitled to claim.
         foreach (var bad in failed)
             sb.AppendLine($"Note: {bad.Label} {bad.Error}.");
+        foreach (var p in problems)
+            sb.AppendLine($"Note: {p}");
         foreach (var d in resolution.Degraded)
             sb.AppendLine($"Note: {d.Label} is unavailable ({d.State}).");
 
@@ -1994,15 +2056,22 @@ public sealed partial class MailTools(
     /// Graph accepts a well-known folder name wherever it accepts a folder id, so the
     /// common destinations need no lookup at all. The synonyms are what people actually
     /// say: nobody asks to move something to "deleteditems".
+    /// <para>
+    /// Graph's own names are accepted as themselves too. Before OP2-300 "sentitems" was not
+    /// on this list, so it fell through to a lookup by display name, where no folder is
+    /// called that, and the one spelling a caller copies out of Graph's documentation was
+    /// the one that failed. Gmail's system label ids (SENT, DRAFT, TRASH, SPAM, INBOX) land
+    /// here as well, since the match ignores case.
+    /// </para>
     /// </summary>
     public static string? WellKnown(string? said) => (said ?? "").Trim().ToLowerInvariant() switch
     {
         "archive" or "archived" => "archive",
-        "trash" or "bin" or "delete" or "deleted" or "deleted items" or "rubbish" => "deleteditems",
-        "junk" or "spam" or "junk email" or "junk e-mail" => "junkemail",
+        "trash" or "bin" or "delete" or "deleted" or "deleted items" or "deleteditems" or "rubbish" => "deleteditems",
+        "junk" or "spam" or "junk email" or "junk e-mail" or "junkemail" => "junkemail",
         "inbox" => "inbox",
         "drafts" or "draft" => "drafts",
-        "sent" or "sent items" => "sentitems",
+        "sent" or "sent items" or "sentitems" => "sentitems",
         _ => null,
     };
 
@@ -2163,14 +2232,7 @@ public sealed partial class MailTools(
     public static string NoFolder(string label, string? said, IReadOnlyList<MailFolder> folders)
     {
         var term = (said ?? "").Trim();
-
-        var near = folders
-            .Where(f => term.Length > 1
-                        && (f.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
-                            || term.Contains(f.Name, StringComparison.OrdinalIgnoreCase)))
-            .Select(f => f.Path)
-            .Take(5)
-            .ToList();
+        var near = Near(term, folders);
 
         var instead = near.Count > 0
             ? $"Closest {(near.Count == 1 ? "is" : "are")} "
@@ -2188,6 +2250,98 @@ public sealed partial class MailTools(
                   + "be there and out of my reach."
                 : "")
             + ".";
+    }
+
+    /// <summary>Folders whose names contain, or are contained in, what was said.</summary>
+    private static List<string> Near(string term, IReadOnlyList<MailFolder> folders) =>
+        folders
+            .Where(f => term.Length > 1
+                        && (f.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
+                            || term.Contains(f.Name, StringComparison.OrdinalIgnoreCase)))
+            .Select(f => f.Path)
+            .Take(5)
+            .ToList();
+
+    /// <summary>
+    /// Where a read — list_mail, search_mail — should look: an id the provider accepts and
+    /// the name to say it by, or the sentence to say instead (OP2-300).
+    /// </summary>
+    public sealed record FolderScope(string? Id, string Spoken, string? Problem);
+
+    /// <summary>
+    /// Turns what a caller called a folder into something the provider can be asked for.
+    /// <para>
+    /// In order: a standard name (<c>sentitems</c>, "Sent Items", "sent"), which Graph takes
+    /// wherever it takes an id and Gmail maps to a system label, so it needs no listing;
+    /// then an id, a full path, a trailing path or a display name from
+    /// <paramref name="folders"/> — display names come from the mailbox itself, so a German
+    /// "Gesendete Elemente" is found the same way as "Sent Items"; then any other Graph
+    /// well-known name the listing carries, such as <c>outbox</c>; then, on Graph, anything
+    /// shaped like a folder id, which is passed through for Graph to refuse if it is wrong,
+    /// since a hidden or very deep folder can be real without being in the listing.
+    /// </para>
+    /// <para>
+    /// Nothing falls back. Unknown and ambiguous both refuse, naming the folder and
+    /// list_folders, because the bug this exists for was an Inbox listing presented as Sent
+    /// Items: wrong data that looked like an answer.
+    /// </para>
+    /// </summary>
+    public static FolderScope ReadScope(
+        IReadOnlyList<MailFolder> folders, string said, string label, ProviderKind provider)
+    {
+        var term = (said ?? "").Trim();
+        if (WellKnown(term) is { } wk) return new(wk, Spoken(term, provider), null);
+
+        var hits = Matches(folders, term);
+        if (hits.Count == 0)
+            hits = folders.Where(f => Same(f.WellKnownName, term)).ToList();
+
+        var words = MailWords.For(provider);
+        return hits switch
+        {
+            [var only] => new(only.Id, only.Path, null),
+            [] when provider != ProviderKind.Google && LooksLikeGraphId(term) => new(term, "that folder", null),
+            [] => new(null, term, NoFolderToRead(label, term, folders, provider)),
+            _ => new(null, term,
+                $"\"{term}\" is the name of {hits.Count} {words.Folder}s in {label} — "
+                + $"{Untrusted.Scrub(string.Join(", ", hits.Select(f => f.Path)))}. Nothing was listed; "
+                + "say the full path to pick one."),
+        };
+    }
+
+    /// <summary>
+    /// A Graph folder id: a long run of base64. Nobody types one, and no display name looks
+    /// like one, so the shape is enough to pass it through untouched.
+    /// </summary>
+    private static bool LooksLikeGraphId(string term) =>
+        term.Length >= 40 && term.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '+' or '/' or '=' or '-' or '_');
+
+    /// <summary>
+    /// Why a read was refused, for a folder that is not there (OP2-300). Unlike
+    /// <see cref="NoFolder"/> it offers no folder to be made: the caller wanted to read
+    /// something, and an empty new folder is not what they were looking for.
+    /// </summary>
+    public static string NoFolderToRead(
+        string label, string? said, IReadOnlyList<MailFolder> folders, ProviderKind provider)
+    {
+        var term = (said ?? "").Trim();
+        var words = MailWords.For(provider);
+        var near = Near(term, folders);
+        var standard = words.IsGmail
+            ? "inbox, sent, drafts, spam, trash"
+            : "inbox, sentitems, drafts, deleteditems, archive, junkemail";
+
+        return $"No {words.Folder} called \"{term}\" in {label}, so nothing was listed — I won't show "
+             + "a different folder in its place. "
+             + (near.Count > 0
+                 ? $"Closest {(near.Count == 1 ? "is" : "are")} {Untrusted.Scrub(string.Join(", ", near))}. "
+                 : "")
+             + $"Call list_folders for {label} to see the {words.Folder}s it has, then pass one of "
+             + $"those names or paths, or a standard one: {standard}."
+             + (Deeper(folders) > 0
+                 ? " This mailbox has more folders than I was able to walk, so it may be there "
+                   + "and out of my reach."
+                 : "");
     }
 
     /// <summary>
