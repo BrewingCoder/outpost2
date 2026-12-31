@@ -32,7 +32,6 @@ public sealed class BodyFormatTests
     /// </summary>
     private const string Code = "def greet(name):\n    # **not bold**, `not code`\n    if a < b and c > d:\n        return f\"<b>{name}</b> & co\"\n\n- not a bullet\n";
 
-    private const string CallerHtml = "<table><tr><td style=\"color:red\">Q3 &amp; Q4</td></tr></table>";
 
     // ── what callers say ─────────────────────────────────────────────────────
 
@@ -44,8 +43,6 @@ public sealed class BodyFormatTests
     [InlineData("text", MailBodyFormat.Text)]
     [InlineData("plain", MailBodyFormat.Text)]
     [InlineData("TEXT", MailBodyFormat.Text)]
-    [InlineData("html", MailBodyFormat.Html)]
-    [InlineData("HTML", MailBodyFormat.Html)]
     public void What_callers_say_is_understood(string? said, MailBodyFormat expected)
     {
         Assert.Null(MailTools.BodyFormatProblem(said, out var format));
@@ -64,7 +61,22 @@ public sealed class BodyFormatTests
         Assert.NotNull(problem);
         Assert.Contains("markdown", problem);
         Assert.Contains("text", problem);
-        Assert.Contains("html", problem);
+        Assert.Contains("Nothing was sent", problem);
+    }
+
+    [Theory]
+    [InlineData("html")]
+    [InlineData("HTML")]
+    [InlineData("text/html")]
+    public void Raw_html_is_refused_by_name_and_markdown_offered(string said)
+    {
+        // Markdown is escaped first and then allowed a safe subset (OP2-8). A raw HTML body
+        // would let a steered send carry tracking images, forms or a disguised link.
+        var problem = MailTools.BodyFormatProblem(said, out _);
+
+        Assert.NotNull(problem);
+        Assert.Contains("Raw HTML bodies aren't accepted", problem);
+        Assert.Contains("Markdown", problem);
         Assert.Contains("Nothing was sent", problem);
     }
 
@@ -135,20 +147,6 @@ public sealed class BodyFormatTests
         Assert.Equal(Code, content);
     }
 
-    [Fact]
-    public async Task Html_goes_to_graph_as_given_not_escaped_or_rendered_again()
-    {
-        var (mail, wire) = GraphMail(_ => new HttpResponseMessage(HttpStatusCode.Accepted));
-
-        await mail.SendAsync(Work, new OutgoingMail
-        {
-            To = ["a@example.com"], Subject = "figures", Body = CallerHtml, Format = MailBodyFormat.Html,
-        });
-
-        var (type, content) = GraphBody(Assert.Single(wire.Calls).Body);
-        Assert.Equal("HTML", type);
-        Assert.Equal(CallerHtml, content);
-    }
 
     [Fact]
     public async Task The_default_is_still_markdown_rendered_to_html()
@@ -198,18 +196,6 @@ public sealed class BodyFormatTests
         Assert.True(content.IndexOf("not bold", StringComparison.Ordinal) < content.IndexOf("the original", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task An_html_forward_carries_the_callers_html_as_given()
-    {
-        var (mail, wire) = GraphMail(DraftThenOk);
-
-        await mail.SendReplyAsync(Work, "m1", ReplyKind.Forward, CallerHtml, ["bob@example.com"],
-            format: MailBodyFormat.Html);
-
-        var (_, content) = GraphBody(Assert.Single(wire.Calls, c => c.Method == "PATCH").Body);
-        Assert.Contains(CallerHtml, content);
-        Assert.DoesNotContain("&lt;table", content);
-    }
 
     [Fact]
     public async Task A_reply_with_no_format_is_rendered_as_it_always_was()
@@ -246,7 +232,6 @@ public sealed class BodyFormatTests
 
     [Theory]
     [InlineData(MailBodyFormat.Text, "Text")]
-    [InlineData(MailBodyFormat.Html, "HTML")]
     public async Task A_graph_send_with_attachments_keeps_the_body_as_written(MailBodyFormat format, string graphType)
     {
         var wire = new Graph(c =>
@@ -256,7 +241,7 @@ public sealed class BodyFormatTests
         var f = File("report.pdf");
         var sender = new LargeAttachmentSender(new MsTokens(), new Staged(new() { [f.Id] = Pdf }), new OneClient(wire),
             NullLogger<LargeAttachmentSender>.Instance);
-        var body = format == MailBodyFormat.Text ? Code : CallerHtml;
+        var body = Code;
 
         var outcome = await sender.SendAsync(Work, new OutgoingMail
         {
@@ -347,21 +332,6 @@ public sealed class BodyFormatTests
         Assert.Null(m.HtmlBody);   // no HTML anywhere to drift from what was written
     }
 
-    [Fact]
-    public async Task Html_goes_to_gmail_as_given_with_a_plain_alternative()
-    {
-        var (mail, wire) = GmailMail();
-
-        await mail.SendAsync(Personal, new OutgoingMail
-        {
-            To = ["ann@example.com"], Subject = "figures", Body = CallerHtml, Format = MailBodyFormat.Html,
-        });
-
-        var m = Assert.Single(wire.Sent);
-        Assert.IsType<MultipartAlternative>(m.Body);
-        Assert.Equal(CallerHtml, m.HtmlBody);
-        Assert.Contains("Q3 & Q4", m.TextBody);
-    }
 
     [Fact]
     public async Task A_text_reply_from_gmail_is_escaped_above_the_quote_and_never_rendered()

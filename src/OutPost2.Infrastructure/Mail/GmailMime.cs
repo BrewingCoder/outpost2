@@ -33,7 +33,7 @@ public static class GmailMime
     /// <summary>
     /// The body for what the caller wrote, in the format they wrote it in (OP2-306). Text
     /// is a single text/plain part, exactly as written — no HTML, and so no alternative to
-    /// drift from it. Markdown and HTML go as HTML with a plain-text alternative.
+    /// drift from it. Markdown goes as HTML with a plain-text alternative.
     /// </summary>
     public static MimeEntity BodyOf(string body, MailBodyFormat format) =>
         format == MailBodyFormat.Text

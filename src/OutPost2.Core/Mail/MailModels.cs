@@ -285,14 +285,16 @@ public enum MailBodyFormat
     /// <summary>Sent as plain text, exactly as written. No conversion of any kind.</summary>
     Text,
 
-    /// <summary>The caller's own HTML, sent as given — not escaped, not rendered again.</summary>
-    Html,
+    // No raw HTML, on purpose. Markdown is rendered by escaping everything and then allowing
+    // a small safe subset (OP2-8), so a body an injected instruction steered cannot carry
+    // tracking images, forms, hidden text or a link whose text and target disagree. A raw
+    // HTML format would hand all of that back; OP2-306 asked only for plain text.
 }
 
 public static class MailBodyFormats
 {
     /// <summary>The values a caller can pass, for a refusal to list.</summary>
-    public const string Valid = "markdown (the default), text or html";
+    public const string Valid = "markdown (the default) or text";
 
     /// <summary>
     /// What a caller asked for, as a format. Null for anything not recognised, so the send
@@ -303,7 +305,6 @@ public static class MailBodyFormats
     {
         "" or "markdown" or "md" or "default" => MailBodyFormat.Markdown,
         "text" or "plain" or "plaintext" or "plain text" or "txt" or "text/plain" => MailBodyFormat.Text,
-        "html" or "text/html" => MailBodyFormat.Html,
         _ => null,
     };
 }

@@ -573,7 +573,7 @@ public sealed partial class MailTools(
         [Description("Which connection to send from, e.g. 'work'. Required when more than one could send.")] string? connection = null,
         [Description("CC addresses, comma separated.")] string? cc = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
-        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text — use it for source code, logs or anything whose spacing matters; 'html' sends your own HTML as given.")] string? bodyFormat = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text — use it for source code, logs or anything whose spacing matters.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (ImportanceProblem(importance, out var level) is { } bad) return bad;
@@ -623,7 +623,7 @@ public sealed partial class MailTools(
         [Description("Extra addresses to copy in, comma separated.")] string? addCc = null,
         [Description("Addresses or names already on the thread to take off, comma separated. Must match exactly what read_mail showed; nothing is sent if one matches nobody.")] string? drop = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
-        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes in exactly as written, never rendered — use it for source code or anything whose spacing matters; 'html' is your own HTML, as given. The quoted original below it stays as it was.")] string? bodyFormat = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes in exactly as written, never rendered — use it for source code or anything whose spacing matters. The quoted original below it stays as it was.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (ImportanceProblem(importance, out var level) is { } bad) return bad;
@@ -673,7 +673,7 @@ public sealed partial class MailTools(
         [Description("Who to forward it to, comma separated.")] string to,
         [Description("A note to put above the forwarded message. Markdown unless bodyFormat says otherwise.")] string? body = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
-        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes in exactly as written, never rendered — use it for source code or anything whose spacing matters; 'html' is your own HTML, as given. The quoted original below it stays as it was.")] string? bodyFormat = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes in exactly as written, never rendered — use it for source code or anything whose spacing matters. The quoted original below it stays as it was.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (ImportanceProblem(importance, out var level) is { } bad) return bad;
@@ -1996,9 +1996,15 @@ public sealed partial class MailTools(
     {
         var parsed = MailBodyFormats.Parse(said);
         format = parsed ?? MailBodyFormat.Markdown;
-        return parsed is null
-            ? $"I don't know the body format \"{Untrusted.Scrub(said ?? "")}\". It can be {MailBodyFormats.Valid}. {nothing}"
-            : null;
+        if (parsed is not null) return null;
+
+        // Asked for by name, so said by name: raw HTML is left out on purpose, not forgotten.
+        var t = (said ?? "").Trim();
+        if (t.Equals("html", StringComparison.OrdinalIgnoreCase) || t.Equals("text/html", StringComparison.OrdinalIgnoreCase))
+            return "Raw HTML bodies aren't accepted: Markdown is rendered to a safe subset of HTML "
+                   + $"(bold, italics, lists, links, code), so write the body in Markdown, or as text. {nothing}";
+
+        return $"I don't know the body format \"{Untrusted.Scrub(said ?? "")}\". It can be {MailBodyFormats.Valid}. {nothing}";
     }
 
     /// <summary>Read back with the confirmation, so "it went out flagged" is something the user was told rather than assumed.</summary>

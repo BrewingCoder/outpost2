@@ -240,7 +240,7 @@ public sealed class CalendarTools(
         [Description("Attach a Teams meeting link.")] bool online = false,
         [Description("Mark the time as free rather than busy — for a reminder or a hold.")] bool free = false,
         [Description("Which connection, e.g. 'work'. Required when more than one could be used.")] string? connection = null,
-        [Description("How the notes are written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text; 'html' is your own HTML, as given.")] string? bodyFormat = null,
+        [Description("How the notes are written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (MailTools.BodyFormatProblem(bodyFormat, out var format, "Nothing was created.") is { } badFormat)

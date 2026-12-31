@@ -235,7 +235,6 @@ public sealed class MailProviderSeamTests
     [Theory]
     [InlineData(null, MailBodyFormat.Markdown)]
     [InlineData("text", MailBodyFormat.Text)]
-    [InlineData("html", MailBodyFormat.Html)]
     public async Task Send_mail_hands_the_body_format_to_the_provider(string? said, MailBodyFormat expected)
     {
         // OP2-306: the tool is where the caller's choice enters, and nothing below it can
@@ -256,7 +255,7 @@ public sealed class MailProviderSeamTests
 
         var said = await w.Tools.SendMail("a@example.com", "Hi", "Hello.", connection: "work", bodyFormat: "rtf");
 
-        Assert.Contains("markdown (the default), text or html", said);
+        Assert.Contains("markdown (the default) or text", said);
         Assert.Contains("Nothing was sent", said);
         Assert.Empty(w.Microsoft.Sent);
         Assert.Empty(w.Google!.Sent);

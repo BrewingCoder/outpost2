@@ -141,7 +141,7 @@ public sealed class FileAndJobTools(
         [Description("Which connection to send from. Required when more than one could send.")] string? connection = null,
         [Description("CC addresses, comma separated.")] string? cc = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
-        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text — use it for source code, logs or anything whose spacing matters; 'html' sends your own HTML as given.")] string? bodyFormat = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text — use it for source code, logs or anything whose spacing matters.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (MailTools.ImportanceProblem(importance, out var level) is { } bad) return bad;
