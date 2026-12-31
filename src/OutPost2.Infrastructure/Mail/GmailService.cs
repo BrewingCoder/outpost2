@@ -336,7 +336,7 @@ public sealed partial class GmailService(
         // the only part that matters (OP2-303). Judged on the outermost subject prefix, so
         // "RE: Fwd: x" - a reply to a forward - still strips.
         var subject = Decode(h.GetValueOrDefault("subject")) ?? "";
-        var wantsEverything = full || LooksForwarded(subject);
+        var wantsEverything = full || MailSubject.IsForward(subject);
 
         var whole = html is not null ? HtmlToText.Convert(html) : (plain ?? "");
 
@@ -381,18 +381,6 @@ public sealed partial class GmailService(
             QuotedHistoryStripped = stripped,
             StrippedHistoryChars = strippedChars,
         };
-    }
-
-    /// <summary>
-    /// Whether this message is itself a forward, judged on the OUTERMOST subject prefix.
-    /// </summary>
-    private static bool LooksForwarded(string? subject)
-    {
-        var s = (subject ?? "").TrimStart();
-        return s.StartsWith("fw:", StringComparison.OrdinalIgnoreCase)
-            || s.StartsWith("fwd:", StringComparison.OrdinalIgnoreCase)
-            || s.StartsWith("fw :", StringComparison.OrdinalIgnoreCase)
-            || s.StartsWith("tr:", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

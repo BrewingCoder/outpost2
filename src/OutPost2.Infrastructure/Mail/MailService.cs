@@ -239,7 +239,7 @@ public sealed class MailService(
         //
         // Only the OUTERMOST prefix decides. "RE: FW: ..." is a reply to a forward, and
         // there the newest content really is the point, so uniqueBody stays right.
-        var wantsEverything = full || LooksForwarded(m.Subject);
+        var wantsEverything = full || MailSubject.IsForward(m.Subject);
         var source = wantsEverything ? (m.Body ?? m.UniqueBody) : (m.UniqueBody ?? m.Body);
         var text = Flatten(source);
 
@@ -1519,19 +1519,6 @@ public sealed class MailService(
         string.Equals(body?.ContentType, "html", StringComparison.OrdinalIgnoreCase)
             ? HtmlToText.Convert(body?.Content)
             : (body?.Content ?? "");
-
-    /// <summary>
-    /// Whether this message is itself a forward, judged on the OUTERMOST subject prefix.
-    /// "RE: FW: x" is a reply and answers false; "FW: RE: x" is a forward and answers true.
-    /// </summary>
-    private static bool LooksForwarded(string? subject)
-    {
-        var s = (subject ?? "").TrimStart();
-        return s.StartsWith("fw:", StringComparison.OrdinalIgnoreCase)
-            || s.StartsWith("fwd:", StringComparison.OrdinalIgnoreCase)
-            || s.StartsWith("fw :", StringComparison.OrdinalIgnoreCase)
-            || s.StartsWith("tr:", StringComparison.OrdinalIgnoreCase);   // Outlook, French UI
-    }
 
     private static string Describe(System.Net.HttpStatusCode status, string body)
     {
