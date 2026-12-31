@@ -107,10 +107,18 @@ public static class ToolArgumentRepair
         if (types.Contains("integer") || types.Contains("number"))
         {
             if (value.ValueKind == JsonValueKind.Number) return (null, null);
+            // No thousands separators: .NET does not check where they go, so "1,5" would
+            // become 15, a guess that changes the meaning.
             if (value.ValueKind == JsonValueKind.String
-                && decimal.TryParse(value.GetString()?.Trim(), NumberStyles.Number, CultureInfo.InvariantCulture, out var d)
-                && (!types.Contains("integer") || types.Contains("number") || decimal.Truncate(d) == d))
-                return (Element(d), null);
+                && decimal.TryParse(value.GetString()?.Trim(), NumberStyles.Integer | NumberStyles.AllowDecimalPoint,
+                                    CultureInfo.InvariantCulture, out var d))
+            {
+                if (types.Contains("number")) return (Element(d), null);
+                // "3.0" is 3, but serialising the decimal keeps its scale and the int binder
+                // refuses 3.0; written as a long it binds.
+                if (decimal.Truncate(d) == d && d is >= long.MinValue and <= long.MaxValue)
+                    return (Element((long)d), null);
+            }
         }
 
         if (types.Contains("boolean"))
@@ -156,12 +164,13 @@ public static class ToolArgumentRepair
                     result[e.Name] = e.Value.GetRawText();
                     changed = true;
                     break;
-                case JsonValueKind.Null when valueTypes.Contains("null"):
+                case JsonValueKind.Null:
+                    // Passed through as it always was: the binder accepts it, and the tool's
+                    // own answer ("No value was given for Type; it takes ...") is the better one.
                     result[e.Name] = null;
                     break;
                 default:
-                    return (null, $"has a value for \"{e.Name}\" that is {Kind(e.Value)}; every value must be text"
-                                  + (valueTypes.Contains("null") ? " (or null)." : "."));
+                    return (null, $"has a value for \"{e.Name}\" that is {Kind(e.Value)}; every value must be text.");
             }
         }
         return changed ? (Element(result), null) : (null, null);

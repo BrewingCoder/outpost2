@@ -68,6 +68,8 @@ public sealed class ToolArgumentRepairTests
 
     [Theory]
     [InlineData("""{"count":"3"}""", "count", "3")]
+    [InlineData("""{"count":"3.0"}""", "count", "3")]
+    [InlineData("""{"count":" -4 "}""", "count", "-4")]
     [InlineData("""{"force":"true"}""", "force", "true")]
     [InlineData("""{"tags":"[\"a\",\"b\"]"}""", "tags", """["a","b"]""")]
     [InlineData("""{"project":5}""", "project", "\"5\"")]
@@ -86,6 +88,7 @@ public sealed class ToolArgumentRepairTests
     [InlineData("""{"fields":{"Type":{"name":"Task"}}}""", "'fields' has a value for \"Type\" that is an object; every value must be text")]
     [InlineData("""{"count":"three"}""", "'count' was given as text, but it must be a whole number")]
     [InlineData("""{"count":"2.5"}""", "'count' was given as text, but it must be a whole number")]
+    [InlineData("""{"count":"1,5"}""", "'count' was given as text, but it must be a whole number")]
     [InlineData("""{"count":null}""", "'count' cannot be null")]
     [InlineData("""{"force":"yes"}""", "'force' was given as text, but it must be true or false")]
     public void Anything_else_is_refused_by_name(string json, string expected)
@@ -96,6 +99,30 @@ public sealed class ToolArgumentRepairTests
         Assert.StartsWith("probe: the argument ", problem);
         Assert.Contains(expected, problem);
         Assert.EndsWith("Nothing was done; call again with it corrected.", problem);
+    }
+
+    [Fact]
+    public void A_null_value_in_a_text_map_passes_through_for_the_tool_to_answer()
+    {
+        var (problem, args) = Run("""{"fields":{"Type":null,"Story Points":2}}""");
+
+        Assert.Null(problem);
+        var map = args["fields"].Deserialize<Dictionary<string, string?>>()!;
+        Assert.Null(map["Type"]);
+        Assert.Equal("2", map["Story Points"]);
+    }
+
+    [Fact]
+    public void Repaired_arguments_bind_where_the_originals_did_not()
+    {
+        // The point of the whole exercise: what comes out must be what the SDK's binder
+        // takes for these parameter types.
+        var (problem, args) = Run("""{"fields":"{\"Story Points\": 2}","count":"3.0","force":"false"}""");
+
+        Assert.Null(problem);
+        Assert.Equal("2", args["fields"].Deserialize<Dictionary<string, string>>()!["Story Points"]);
+        Assert.Equal(3, args["count"].Deserialize<int>());
+        Assert.False(args["force"].Deserialize<bool>());
     }
 
     [Fact]
