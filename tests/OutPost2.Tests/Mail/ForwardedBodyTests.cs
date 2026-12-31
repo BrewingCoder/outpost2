@@ -149,6 +149,57 @@ public class ForwardedBodyTests
         Assert.False(m.QuotedHistoryStripped);
     }
 
+    // ── the history note only when there was history ─────────────────────────
+
+    private static HttpResponseMessage Html(string subject, string unique, string body) => Ok($$"""
+        {
+          "id": "AAMk",
+          "subject": {{JsonSerializer.Serialize(subject)}},
+          "from": { "emailAddress": { "name": "Selena", "address": "s@example.com" } },
+          "toRecipients": [],
+          "ccRecipients": [],
+          "receivedDateTime": "2026-10-30T22:27:48Z",
+          "isRead": true,
+          "hasAttachments": false,
+          "uniqueBody": { "contentType": "html", "content": {{JsonSerializer.Serialize(unique)}} },
+          "body":       { "contentType": "html", "content": {{JsonSerializer.Serialize(body)}} }
+        }
+        """);
+
+    [Fact]
+    public async Task A_message_with_no_history_does_not_claim_some_when_only_the_markup_differs()
+    {
+        // uniqueBody is a fragment and body the whole document, so the same words convert
+        // with different breaks and spacing. A raw length difference called that "quoted
+        // history left out" on a message that has none.
+        const string unique = "<div>Hello Sam,</div><div>see you at 3 on Thursday.</div>";
+        const string body =
+            "<html><head><style>p { margin: 0 }</style></head><body>"
+          + "<div dir=\"ltr\"><p>Hello   Sam,</p>\n\n<p>see you at 3\n on Thursday.</p></div>"
+          + "<p>&nbsp;</p><div>\u200B</div></body></html>";
+        var mail = Service(_ => Html("RE: Thursday", unique, body));
+
+        var m = await mail.ReadAsync(Work, "AAMk");
+
+        Assert.Contains("see you at 3", m!.Body);
+        Assert.True(m.QuotedHistoryStripped);
+        Assert.Equal(0, m.StrippedHistoryChars);
+    }
+
+    [Fact]
+    public async Task Real_history_below_html_still_counts()
+    {
+        const string unique = "<div>Yes, 3pm works.</div>";
+        const string body = "<html><body><div>Yes, 3pm works.</div><hr>"
+                          + "<div>From: Sam<br>Can we move Thursday's call?</div></body></html>";
+        var mail = Service(_ => Html("RE: Thursday", unique, body));
+
+        var m = await mail.ReadAsync(Work, "AAMk");
+
+        Assert.DoesNotContain("Can we move", m!.Body);
+        Assert.True(m.StrippedHistoryChars > 0);
+    }
+
     // ── OP2-301 ──────────────────────────────────────────────────────────────
 
     [Fact]

@@ -357,7 +357,7 @@ public sealed partial class GmailService(
         }
 
         var strippedChars = stripped
-            ? Math.Max(0, HtmlToText.TrimSignature(whole).Length - HtmlToText.TrimSignature(text).Length)
+            ? HtmlToText.MeaningfulExtra(HtmlToText.TrimSignature(whole), HtmlToText.TrimSignature(text))
             : 0;
 
         return new MailMessage

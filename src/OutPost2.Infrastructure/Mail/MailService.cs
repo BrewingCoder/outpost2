@@ -247,13 +247,11 @@ public sealed class MailService(
 
         // What the strip actually cost, so the caller can be told rather than left to infer
         // it from a body that simply stops. Measured against the full body we already have
-        // in hand - this adds no second request.
+        // in hand - this adds no second request. Layout-only differences between the two
+        // renderings do not count, or a message with no history would claim some.
         var strippedChars = 0;
         if (!ReferenceEquals(source, m.Body) && m.Body is not null)
-        {
-            var whole = HtmlToText.TrimSignature(Flatten(m.Body));
-            strippedChars = Math.Max(0, whole.Length - text.Length);
-        }
+            strippedChars = HtmlToText.MeaningfulExtra(HtmlToText.TrimSignature(Flatten(m.Body)), text);
 
         return new MailMessage
         {

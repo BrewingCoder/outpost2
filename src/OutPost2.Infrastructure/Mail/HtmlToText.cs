@@ -144,6 +144,36 @@ public static partial class HtmlToText
         return text;
     }
 
+    [GeneratedRegex(@"[\s\u200B\u200C\u200D\uFEFF]+")]
+    private static partial Regex AnyWhitespace();
+
+    /// <summary>
+    /// How much real text <paramref name="whole"/> carries that <paramref name="kept"/> does
+    /// not - zero when the two differ only in layout.
+    /// <para>
+    /// The two are often converted from DIFFERENT markup: Graph's uniqueBody is a fragment
+    /// and its body the full document, so the same words can come out with different line
+    /// breaks and spacing. A raw length difference then reports a few characters of "quoted
+    /// history left out" on a message that has none, which sends a caller off to fetch
+    /// history that does not exist. So both are compared with every whitespace run reduced
+    /// to one space, and whatever is left over must contain a letter or a digit to count.
+    /// </para>
+    /// </summary>
+    public static int MeaningfulExtra(string? whole, string? kept)
+    {
+        var w = AnyWhitespace().Replace(whole ?? "", " ").Trim();
+        var k = AnyWhitespace().Replace(kept ?? "", " ").Trim();
+        if (w.Length <= k.Length) return 0;
+
+        // The kept part is normally the head of the whole, so what remains is exactly what
+        // was dropped. If it is not found (the fragments were rendered too differently to
+        // line up), the length difference is all there is to go on.
+        var at = k.Length == 0 ? 0 : w.IndexOf(k, StringComparison.Ordinal);
+        var extra = at < 0 ? w : w.Remove(at, k.Length);
+
+        return extra.Any(char.IsLetterOrDigit) ? w.Length - k.Length : 0;
+    }
+
     /// <summary>
     /// Clamps text to a budget, cutting on a line boundary and saying it was cut.
     /// Silent truncation would let a model confidently summarise half a message.

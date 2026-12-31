@@ -126,6 +126,25 @@ public class HtmlToTextTests
         Assert.Equal(text, HtmlToText.TrimSignature(text));
     }
 
+    // ── what a strip left out ────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("Hello Sam,\n\nsee you at 3.", "Hello Sam, see you at 3.")]   // breaks only
+    [InlineData("Hello  Sam,\u00A0see you at 3.\n\n\u200B", "Hello Sam, see you at 3.")]
+    [InlineData("Hello Sam, see you at 3.\n\n----\n", "Hello Sam, see you at 3.")]   // a rule, no words
+    [InlineData("Same.", "Same.")]
+    [InlineData("", "")]
+    public void Layout_only_differences_are_not_left_out_text(string whole, string kept)
+    {
+        Assert.Equal(0, HtmlToText.MeaningfulExtra(whole, kept));
+    }
+
+    [Fact]
+    public void Text_beyond_the_kept_part_is_counted()
+    {
+        Assert.True(HtmlToText.MeaningfulExtra("Yes.\n\nOn Monday Sam wrote:\n> Can we move it?", "Yes.") > 0);
+    }
+
     // ── clamping ─────────────────────────────────────────────────────────────
 
     [Fact]
