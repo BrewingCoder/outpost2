@@ -21,6 +21,9 @@ public class DeniedModel : PageModel
     public bool Unconfigured => Reason == "unconfigured";
     public bool Preview => Reason == "preview";
 
+    /// <summary>A preview session that was working and has now ended (OP2-327).</summary>
+    public bool PreviewEnded => Reason == "preview-ended";
+
     public void OnGet(string? reason, string? login, string? returnUrl)
     {
         Reason = reason;

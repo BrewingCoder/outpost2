@@ -13,8 +13,15 @@ public interface IPreviewLinkService
     Task<(PreviewLink Link, string Token)> MintAsync(
         Guid userId, string label, TimeSpan? lifetime = null, CancellationToken ct = default);
 
-    /// <summary>Returns the owning user id, or null if the token is unknown, spent or stale.</summary>
-    Task<Guid?> RedeemAsync(string token, string? from, CancellationToken ct = default);
+    /// <summary>Returns the link, or null if the token is unknown, revoked or expired.</summary>
+    Task<PreviewLink?> RedeemAsync(string token, string? from, CancellationToken ct = default);
+
+    /// <summary>
+    /// Whether the link a preview session was minted from is still usable: it exists, is
+    /// <paramref name="userId"/>'s, is unrevoked and unexpired. Asked on every request a
+    /// preview session makes (OP2-327), so it is one primary-key read and writes nothing.
+    /// </summary>
+    Task<bool> IsLiveAsync(Guid userId, string tokenHash, CancellationToken ct = default);
 
     Task<IReadOnlyList<PreviewLink>> ListAsync(Guid userId, CancellationToken ct = default);
 
@@ -23,9 +30,14 @@ public interface IPreviewLinkService
     Task<int> PurgeExpiredAsync(CancellationToken ct = default);
 }
 
-public sealed class PreviewLinkService(OutPostDbContext db, ILogger<PreviewLinkService> log)
+public sealed class PreviewLinkService(
+    OutPostDbContext db, ILogger<PreviewLinkService> log, TimeProvider? clock = null)
     : IPreviewLinkService
 {
+    // A seam for tests: expiry is the whole point of this type, and a test that sleeps
+    // through a link's lifetime is one nobody runs.
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
     public async Task<(PreviewLink, string)> MintAsync(
         Guid userId, string label, TimeSpan? lifetime = null, CancellationToken ct = default)
     {
@@ -40,12 +52,14 @@ public sealed class PreviewLinkService(OutPostDbContext db, ILogger<PreviewLinkS
         // at by anyone who knows the hostname.
         var token = Base64Url(RandomNumberGenerator.GetBytes(32));
 
+        var now = _clock.GetUtcNow();
         var link = new PreviewLink
         {
             TokenHash = Hash(token),
             UserId = userId,
             Label = string.IsNullOrWhiteSpace(label) ? "Preview" : label.Trim(),
-            ExpiresAt = DateTimeOffset.UtcNow.Add(requested),
+            CreatedAt = now,
+            ExpiresAt = now.Add(requested),
         };
 
         db.PreviewLinks.Add(link);
@@ -57,7 +71,7 @@ public sealed class PreviewLinkService(OutPostDbContext db, ILogger<PreviewLinkS
         return (link, token);
     }
 
-    public async Task<Guid?> RedeemAsync(string token, string? from, CancellationToken ct = default)
+    public async Task<PreviewLink?> RedeemAsync(string token, string? from, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(token)) return null;
 
@@ -72,14 +86,14 @@ public sealed class PreviewLinkService(OutPostDbContext db, ILogger<PreviewLinkS
             return null;
         }
 
-        if (!link.IsUsable(DateTimeOffset.UtcNow))
+        var now = _clock.GetUtcNow();
+        if (!link.IsUsable(now))
         {
             log.LogWarning("Preview link '{Label}' refused: {Reason}.", link.Label,
                 link.RevokedAt is not null ? "revoked" : "expired");
             return null;
         }
 
-        var now = DateTimeOffset.UtcNow;
         if (link.FirstUsedAt is null)
         {
             link.FirstUsedAt = now;
@@ -90,14 +104,26 @@ public sealed class PreviewLinkService(OutPostDbContext db, ILogger<PreviewLinkS
         link.UseCount++;
         await db.SaveChangesAsync(ct);
 
-        return link.UserId;
+        return link;
     }
 
-    public async Task<IReadOnlyList<PreviewLink>> ListAsync(Guid userId, CancellationToken ct = default) =>
-        await db.PreviewLinks
-            .Where(l => l.UserId == userId && l.RevokedAt == null && l.ExpiresAt > DateTimeOffset.UtcNow)
+    public async Task<bool> IsLiveAsync(Guid userId, string tokenHash, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(tokenHash)) return false;
+
+        var now = _clock.GetUtcNow();
+        return await db.PreviewLinks.AsNoTracking().AnyAsync(l =>
+            l.TokenHash == tokenHash && l.UserId == userId && l.RevokedAt == null && l.ExpiresAt > now, ct);
+    }
+
+    public async Task<IReadOnlyList<PreviewLink>> ListAsync(Guid userId, CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow();
+        return await db.PreviewLinks
+            .Where(l => l.UserId == userId && l.RevokedAt == null && l.ExpiresAt > now)
             .OrderByDescending(l => l.CreatedAt)
             .ToListAsync(ct);
+    }
 
     public async Task RevokeAsync(Guid userId, string tokenHash, CancellationToken ct = default)
     {
@@ -105,13 +131,14 @@ public sealed class PreviewLinkService(OutPostDbContext db, ILogger<PreviewLinkS
         // able to revoke another's link by guessing a hash.
         await db.PreviewLinks
             .Where(l => l.UserId == userId && l.TokenHash == tokenHash && l.RevokedAt == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(l => l.RevokedAt, DateTimeOffset.UtcNow), ct);
+            .ExecuteUpdateAsync(s => s.SetProperty(l => l.RevokedAt, _clock.GetUtcNow()), ct);
     }
 
-    public Task<int> PurgeExpiredAsync(CancellationToken ct = default) =>
-        db.PreviewLinks
-            .Where(l => l.ExpiresAt < DateTimeOffset.UtcNow.AddDays(-30))
-            .ExecuteDeleteAsync(ct);
+    public Task<int> PurgeExpiredAsync(CancellationToken ct = default)
+    {
+        var cutoff = _clock.GetUtcNow().AddDays(-30);
+        return db.PreviewLinks.Where(l => l.ExpiresAt < cutoff).ExecuteDeleteAsync(ct);
+    }
 
     internal static string Hash(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();

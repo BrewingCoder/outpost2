@@ -43,6 +43,10 @@ var allowlist = new GitHubAllowlist(gh.ParseAllowedUserIds());
 builder.Services.AddSingleton(allowlist);
 builder.Services.AddScoped<UserAccess>();
 
+// One clock for the app, so expiry can be tested without waiting for it (OP2-327). The
+// cookie handler reads the same one.
+builder.Services.AddSingleton(TimeProvider.System);
+
 builder.Services.AddDbContext<OutPostDbContext>(o =>
     o.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 builder.Services.AddScoped<IUserStore, UserStore>();
@@ -295,15 +299,33 @@ var auth = builder.Services
         // they kept using it. A preview session carries its owner's op2:uid, so this covers
         // it too. Rejected, the request continues signed out: a page challenges to /signin,
         // which is anonymous, and signing in again is refused there — no loop.
+        //
+        // A preview session must also still have a live link (OP2-327): revoked or expired,
+        // the session ends on its next request. That is one more lookup, for preview
+        // sessions only. It is sent to say the preview has ended rather than to /signin,
+        // which its holder has no way to use.
         o.Events.OnValidatePrincipal = async ctx =>
         {
             if (Guid.TryParse(ctx.Principal?.FindFirst("op2:uid")?.Value, out var userId)
                 && await ctx.HttpContext.RequestServices.GetRequiredService<UserAccess>()
                     .AllowsAsync(userId, ctx.HttpContext.RequestAborted))
-                return;
+            {
+                if (!ctx.Principal!.IsPreview()
+                    || await PreviewSessions.IsLiveAsync(ctx.Principal!, userId, ctx.HttpContext))
+                    return;
+
+                PreviewSessions.MarkEnded(ctx.HttpContext);
+            }
 
             ctx.RejectPrincipal();
             await ctx.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        };
+
+        var toSignIn = o.Events.OnRedirectToLogin;
+        o.Events.OnRedirectToLogin = ctx =>
+        {
+            if (PreviewSessions.Ended(ctx)) PreviewSessions.RedirectEnded(ctx);
+            return toSignIn(ctx);
         };
     });
 
