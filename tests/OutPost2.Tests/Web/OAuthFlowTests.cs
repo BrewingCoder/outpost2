@@ -348,6 +348,12 @@ public sealed class OAuthFlowTests : IClassFixture<FormBindingTests.Factory>, ID
     /// then the same refresh token, one gets a 200 and every other gets a 400 carrying
     /// <c>invalid_grant</c> — each request in its own scope and DbContext, exactly as
     /// production serves them.
+    /// <para>
+    /// This test is what set <see cref="OAuthOptions.RotationGrace"/>'s default. With a 5 s
+    /// grace it failed: on a cold host the eight simultaneous requests reached the service
+    /// spread over 7 s, the late ones were judged replays, and they revoked the winner's
+    /// grant — a client racing itself, signed out.
+    /// </para>
     /// </summary>
     [SkippableFact]
     public async Task Of_simultaneous_token_requests_spending_one_grant_exactly_one_succeeds()
@@ -355,13 +361,20 @@ public sealed class OAuthFlowTests : IClassFixture<FormBindingTests.Factory>, ID
         Skip.IfNot(_factory.Available, _factory.Why);
         const int n = 8;
 
+        // The grant belongs to the stub user, who is on the allowlist: the token endpoint
+        // refuses any other owner before redemption (OP2-326), which would make every request
+        // here lose for a reason that has nothing to do with the race.
+        await _factory.EnsureStubUserAsync();
+
         string clientId, code;
         var verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
         using (var scope = _factory.Services.CreateScope())
         {
+            var owner = scope.ServiceProvider.GetRequiredService<OutPostDbContext>()
+                .Users.Single(u => u.GitHubUserId == 4242).Id;
             var oauth = scope.ServiceProvider.GetRequiredService<IOAuthService>();
             clientId = (await oauth.RegisterClientAsync("Race test connector", [Redirect])).ClientId;
-            code = await oauth.IssueAuthCodeAsync(clientId, Guid.CreateVersion7(), Redirect,
+            code = await oauth.IssueAuthCodeAsync(clientId, owner, Redirect,
                 Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))), ConnectionLimit.All);
         }
 

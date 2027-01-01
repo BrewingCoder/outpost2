@@ -49,14 +49,25 @@ public sealed class OAuthOptions
     /// revoked.
     /// </para>
     /// <para>
+    /// Why 30 seconds and not 5: the clock starts when the request reaches the token service,
+    /// not when it left the client, and a server can sit on a request for seconds first —
+    /// worst right after a deploy, which is exactly when clients retry. Measured in
+    /// <c>OAuthFlowTests</c>: eight simultaneous requests on a cold host reached the service
+    /// spread over 7 s, and with a 5 s grace the late ones revoked the grant the first one had
+    /// just been given. Thirty is also the default rotation grace of at least one large
+    /// identity provider, where the old token even keeps WORKING during it; here it only
+    /// stops the revocation.
+    /// </para>
+    /// <para>
     /// The cost of the window: if an attacker refreshes with a stolen token first, and the
-    /// real client happens to refresh within these few seconds after, the real client is
-    /// refused and the attacker's chain is not cut. Kept short for that reason. Zero means
-    /// every replay revokes the grant, except one that arrived before the winning rotation
-    /// had even been stamped — that request cannot have been a replay of a token it saw spent.
+    /// real client happens to refresh within these seconds after, the real client is refused
+    /// and the attacker's chain is not cut by that replay (it still ends at the absolute
+    /// deadline, at the next replay outside the window, or at a revocation). Zero means every
+    /// replay revokes the grant, except one that arrived before the winning rotation had even
+    /// been stamped — that request cannot have been a replay of a token it saw spent.
     /// </para>
     /// </summary>
-    public TimeSpan RotationGrace { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan RotationGrace { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>Why these options cannot be used, or null when they can.</summary>
     public string? Problem() =>
