@@ -2,7 +2,7 @@
 @using OutPost2.Web.Pages
 @model DeniedModel
 @{
-    ViewData["Title"] = Model.Preview ? "Link not valid" : "Not authorised";
+    ViewData["Title"] = Model.Preview ? "Link not valid" : Model.PreviewEnded ? "Preview ended" : "Not authorised";
     Layout = "_AuthLayout";
 }
 
@@ -25,6 +25,20 @@ else if (Model.Preview)
     <div class="op-note op-note--info">
         @Icons.Check()
         <span>Nothing was signed in and nothing was recorded against your browser. Ask whoever sent it for a fresh link.</span>
+    </div>
+}
+else if (Model.PreviewEnded)
+{
+    <div>
+        <h2 class="op-h1">This preview has ended</h2>
+        <p class="op-lede">
+            A preview lasts at most 12 hours, and ends as soon as its link expires or is
+            revoked.
+        </p>
+    </div>
+    <div class="op-note op-note--info">
+        @Icons.Check()
+        <span>If the link is still valid, opening it again starts a new preview. Otherwise ask whoever sent it for a fresh one.</span>
     </div>
 }
 else

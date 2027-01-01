@@ -71,8 +71,8 @@ public sealed class PreviewLinkTests : IAsyncLifetime
 
         // Not single-use: a design tool loads a page, then its stylesheets, then the next
         // page. Burning the link on first contact would break it before it rendered.
-        Assert.Equal(_alice, await _svc.RedeemAsync(token, "1.2.3.4 agent"));
-        Assert.Equal(_alice, await _svc.RedeemAsync(token, "1.2.3.4 agent"));
+        Assert.Equal(_alice, (await _svc.RedeemAsync(token, "1.2.3.4 agent"))?.UserId);
+        Assert.Equal(_alice, (await _svc.RedeemAsync(token, "1.2.3.4 agent"))?.UserId);
 
         _db.ChangeTracker.Clear();
         var stored = await _db.PreviewLinks.SingleAsync(l => l.TokenHash == link.TokenHash);
@@ -133,7 +133,7 @@ public sealed class PreviewLinkTests : IAsyncLifetime
         _db.ChangeTracker.Clear();
 
         // Bob knowing the hash must not be enough; ownership is in the WHERE clause.
-        Assert.Equal(_alice, await _svc.RedeemAsync(token, null));
+        Assert.Equal(_alice, (await _svc.RedeemAsync(token, null))?.UserId);
     }
 
     [SkippableFact]
@@ -156,6 +156,31 @@ public sealed class PreviewLinkTests : IAsyncLifetime
         Assert.Null(await _svc.RedeemAsync("", null));
         Assert.Null(await _svc.RedeemAsync("   ", null));
         Assert.Null(await _svc.RedeemAsync("not-a-real-token", null));
+    }
+
+    [SkippableFact]
+    public async Task A_link_is_live_only_while_unrevoked_unexpired_and_for_its_owner()
+    {
+        Skip.IfNot(_ready, _why);
+
+        // What every request a preview session makes is checked against (OP2-327).
+        var (live, _) = await _svc.MintAsync(_alice, "live");
+        var (revoked, _) = await _svc.MintAsync(_alice, "revoked");
+        var (expired, _) = await _svc.MintAsync(_alice, "expired");
+
+        await _svc.RevokeAsync(_alice, revoked.TokenHash);
+        expired.ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+
+        Assert.True(await _svc.IsLiveAsync(_alice, live.TokenHash));
+        Assert.False(await _svc.IsLiveAsync(_alice, revoked.TokenHash));
+        Assert.False(await _svc.IsLiveAsync(_alice, expired.TokenHash));
+
+        // A session names its owner and its link; the two have to agree.
+        Assert.False(await _svc.IsLiveAsync(_bob, live.TokenHash));
+        Assert.False(await _svc.IsLiveAsync(_alice, new string('0', 64)));
+        Assert.False(await _svc.IsLiveAsync(_alice, ""));
     }
 
     [SkippableFact]
@@ -245,14 +270,16 @@ public sealed class PreviewReadOnlyMiddlewareTests
     [InlineData("POST", "/oauth/register")]
     [InlineData("POST", "/mcp")]
     [InlineData("GET", "/mcp")]
-    [InlineData("POST", "/preview/mint")]
+    [InlineData("POST", "/preview-links")]
+    [InlineData("POST", "/preview/revoke")]
     [InlineData("GET", "/files/abc/download")]
     public async Task A_preview_session_cannot_reach_the_paths_that_would_escalate_it(
         string method, string path)
     {
         // The OAuth ones are the point. Without this a read-only, expiring design link
         // could walk the consent flow and mint itself a permanent MCP bearer token —
-        // turning a window into a door. /preview/mint would let it extend itself, and a
+        // turning a window into a door. Minting (a POST to /preview-links) would let it
+        // extend itself, revoking would let it lock out the owner's other links, and a
         // file download hands over bytes rather than UI.
         var (status, continued) = await RunAsync(method, path, preview: true);
         Assert.Equal(StatusCodes.Status403Forbidden, status);

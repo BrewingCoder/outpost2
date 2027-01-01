@@ -21,35 +21,32 @@ public static class PreviewEndpoints
         // ── redeem ──────────────────────────────────────────────────────────
         // Anonymous by necessity: the whole point is that the caller cannot sign in.
         app.MapGet("/preview", async (
-            HttpContext ctx, IPreviewLinkService links, UserAccess access,
+            HttpContext ctx, IPreviewLinkService links, UserAccess access, TimeProvider clock,
             [FromQuery] string? t, [FromQuery] string? to) =>
         {
-            var userId = await links.RedeemAsync(t ?? "", Describe(ctx));
+            var link = await links.RedeemAsync(t ?? "", Describe(ctx));
 
             // One message for unknown, expired and revoked alike. Telling them apart tells
             // a prober which of their guesses was once real. A link whose owner is no longer
             // on the allowlist is the same dead link (OP2-326): the session it would mint
             // is refused on its first request anyway, so it is not minted at all.
-            if (userId is null || !await access.AllowsAsync(userId.Value, ctx.RequestAborted))
+            if (link is null || !await access.AllowsAsync(link.UserId, ctx.RequestAborted))
                 return Results.Redirect("/denied?reason=preview");
 
             var identity = new ClaimsIdentity(
             [
-                new Claim("op2:uid", userId.Value.ToString()),
+                new Claim("op2:uid", link.UserId.ToString()),
                 new Claim(ClaimTypes.Name, "preview"),
                 new Claim(PreviewClaim, "1"),
+                // What every later request checks the session against (OP2-327).
+                new Claim(PreviewSessions.LinkClaim, link.TokenHash),
             ], CookieAuthenticationDefaults.AuthenticationScheme);
 
+            // Never renewed, and over at the link's expiry or the cap, whichever is first.
             await ctx.SignInAsync(
                 CookieAuthenticationDefaults.AuthenticationScheme,
                 new ClaimsPrincipal(identity),
-                new AuthenticationProperties
-                {
-                    IsPersistent = false,
-                    // Capped independently of the link. A link good for a week should not
-                    // mint a week-long cookie on its last day.
-                    ExpiresUtc = DateTimeOffset.UtcNow.AddHours(12),
-                });
+                PreviewSessions.TicketFor(link, clock.GetUtcNow()));
 
             // Straight back out to a clean URL. The token has now been in the address bar
             // for exactly one request, which is the difference between this and pasting a
@@ -58,20 +55,9 @@ public static class PreviewEndpoints
         }).AllowAnonymous();
 
         // ── manage, from the signed-in web app ──────────────────────────────
-        app.MapPost("/preview/mint", async (
-            HttpContext ctx, IPreviewLinkService links,
-            [FromForm] string label, [FromForm] int? hours) =>
-        {
-            var lifetime = hours is > 0 ? TimeSpan.FromHours(hours.Value) : (TimeSpan?)null;
-            var (link, token) = await links.MintAsync(ctx.User.UserId(), label, lifetime);
-
-            // Handed back in the query string so the page can show it once. It is never
-            // stored, so navigating away loses it — which is the intended behaviour.
-            return Results.Redirect(
-                $"/preview-links?token={Uri.EscapeDataString(token)}" +
-                $"&expires={Uri.EscapeDataString(link.ExpiresAt.ToString("u"))}");
-        }).RequireAuthorization();
-
+        // Minting is a POST to the /preview-links page itself, which shows the new link in
+        // its response. It used to redirect here with the token in the query string, which
+        // put a live credential into browser history and every proxy log (OP2-334).
         app.MapPost("/preview/revoke", async (
             HttpContext ctx, IPreviewLinkService links, [FromForm] string hash) =>
         {
@@ -125,7 +111,7 @@ public sealed class PreviewReadOnlyMiddleware(RequestDelegate next, ILogger<Prev
     /// </summary>
     private static readonly string[] Forbidden =
     [
-        "/oauth", "/mcp", "/preview/mint", "/preview/revoke", "/signin-github",
+        "/oauth", "/mcp", "/preview/revoke", "/signin-github",
     ];
 
     /// <summary>
