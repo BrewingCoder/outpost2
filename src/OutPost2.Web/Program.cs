@@ -48,6 +48,15 @@ builder.Services.AddDbContext<OutPostDbContext>(o =>
 builder.Services.AddScoped<IUserStore, UserStore>();
 builder.Services.AddScoped<OutPost2.Infrastructure.Auth.IOAuthService, OutPost2.Infrastructure.Auth.OAuthService>();
 
+// Refresh-token lifetimes and the reuse grace (OP2-324, OP2-325). Validated at start: a zero
+// lifetime would sign every user out on their next refresh, and should stop a deploy rather
+// than be discovered by the people it signs out.
+builder.Services.AddOptions<OutPost2.Infrastructure.Auth.OAuthOptions>()
+    .Bind(builder.Configuration.GetSection(OutPost2.Infrastructure.Auth.OAuthOptions.SectionName))
+    .Validate(o => o.Problem() is null,
+        "OutPost2:OAuth is invalid: lifetimes must be positive, and RotationGrace between zero and a minute.")
+    .ValidateOnStart();
+
 builder.Services.Configure<OutPost2.Infrastructure.Security.VaultOptions>(
     builder.Configuration.GetSection(OutPost2.Infrastructure.Security.VaultOptions.SectionName));
 builder.Services.Configure<EntraOptions>(builder.Configuration.GetSection(EntraOptions.SectionName));

@@ -8,6 +8,8 @@ using System.Text.RegularExpressions;
 using System.Web;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using OutPost2.Core.Auth;
+using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Data;
 
 namespace OutPost2.Tests.Web;
@@ -339,6 +341,84 @@ public sealed class OAuthFlowTests : IClassFixture<FormBindingTests.Factory>, ID
         Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
         var second = JsonDocument.Parse(await refreshed.Content.ReadAsStringAsync()).RootElement;
         Assert.NotEqual(access, second.GetProperty("access_token").GetString());
+    }
+
+    /// <summary>
+    /// OP2-325 at the endpoint: of N simultaneous token requests spending the same code, and
+    /// then the same refresh token, one gets a 200 and every other gets a 400 carrying
+    /// <c>invalid_grant</c> — each request in its own scope and DbContext, exactly as
+    /// production serves them.
+    /// <para>
+    /// This test is what set <see cref="OAuthOptions.RotationGrace"/>'s default. With a 5 s
+    /// grace it failed: on a cold host the eight simultaneous requests reached the service
+    /// spread over 7 s, the late ones were judged replays, and they revoked the winner's
+    /// grant — a client racing itself, signed out.
+    /// </para>
+    /// </summary>
+    [SkippableFact]
+    public async Task Of_simultaneous_token_requests_spending_one_grant_exactly_one_succeeds()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+        const int n = 8;
+
+        // The grant belongs to the stub user, who is on the allowlist: the token endpoint
+        // refuses any other owner before redemption (OP2-326), which would make every request
+        // here lose for a reason that has nothing to do with the race.
+        await _factory.EnsureStubUserAsync();
+
+        string clientId, code;
+        var verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var owner = scope.ServiceProvider.GetRequiredService<OutPostDbContext>()
+                .Users.Single(u => u.GitHubUserId == 4242).Id;
+            var oauth = scope.ServiceProvider.GetRequiredService<IOAuthService>();
+            clientId = (await oauth.RegisterClientAsync("Race test connector", [Redirect])).ClientId;
+            code = await oauth.IssueAuthCodeAsync(clientId, owner, Redirect,
+                Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))), ConnectionLimit.All);
+        }
+
+        async Task<(HttpStatusCode Status, JsonElement Body)[]> RaceAsync(IReadOnlyList<KeyValuePair<string, string>> form)
+        {
+            var responses = await Task.WhenAll(Enumerable.Range(0, n).Select(_ =>
+                _client.PostAsync("/oauth/token", new FormUrlEncodedContent(form))));
+            var results = new List<(HttpStatusCode, JsonElement)>();
+            foreach (var r in responses)
+                using (r) results.Add((r.StatusCode, JsonDocument.Parse(await r.Content.ReadAsStringAsync()).RootElement.Clone()));
+            return [.. results];
+        }
+
+        var redeemed = await RaceAsync(
+        [
+            new("grant_type", "authorization_code"), new("code", code),
+            new("client_id", clientId), new("redirect_uri", Redirect), new("code_verifier", verifier),
+        ]);
+
+        Assert.Single(redeemed, r => r.Status == HttpStatusCode.OK);
+        Assert.All(redeemed.Where(r => r.Status != HttpStatusCode.OK), r =>
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, r.Status);
+            Assert.Equal("invalid_grant", r.Body.GetProperty("error").GetString());
+        });
+
+        var refresh = redeemed.Single(r => r.Status == HttpStatusCode.OK).Body.GetProperty("refresh_token").GetString()!;
+
+        var refreshed = await RaceAsync(
+        [
+            new("grant_type", "refresh_token"), new("refresh_token", refresh), new("client_id", clientId),
+        ]);
+
+        Assert.Single(refreshed, r => r.Status == HttpStatusCode.OK);
+        Assert.All(refreshed.Where(r => r.Status != HttpStatusCode.OK), r =>
+            Assert.Equal("invalid_grant", r.Body.GetProperty("error").GetString()));
+
+        // The losers raced; they did not replay. The winner's refresh token carries on.
+        var next = refreshed.Single(r => r.Status == HttpStatusCode.OK).Body.GetProperty("refresh_token").GetString()!;
+        using var again = await _client.PostAsync("/oauth/token", new FormUrlEncodedContent(
+        [
+            new("grant_type", "refresh_token"), new("refresh_token", next), new("client_id", clientId),
+        ]));
+        Assert.Equal(HttpStatusCode.OK, again.StatusCode);
     }
 
     [SkippableFact]
