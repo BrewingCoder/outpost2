@@ -23,6 +23,15 @@ namespace OutPost2.Web.Mcp;
 /// is wanted. Nothing is guessed: a value that still does not fit is refused, naming the
 /// argument.
 /// </para>
+/// <para>
+/// Argument NAMES are checked too (OP2-376). The SDK binds arguments to parameters by exact,
+/// case-sensitive name and silently drops the rest, so <c>list_mail(folder=..., limit=3)</c>
+/// against a tool that declared neither returned the Inbox's newest ten as if that had been
+/// asked (OP2-300). Now a name the schema declares passes; one that differs only by case or
+/// <c>_</c>/<c>-</c> separators is renamed to the declared one; anything else is refused,
+/// naming it and listing what the tool takes. A suggestion may be offered, but a different
+/// word is never mapped.
+/// </para>
 /// </summary>
 public static class ToolArgumentRepair
 {
@@ -52,8 +61,7 @@ public static class ToolArgumentRepair
 
     /// <summary>
     /// Repairs <paramref name="args"/> in place against <paramref name="inputSchema"/>.
-    /// Returns null when every argument now fits, or a message naming the first that does
-    /// not.
+    /// Returns null when every argument now fits, or a message saying what does not.
     /// </summary>
     public static string? Repair(string toolName, JsonElement inputSchema, IDictionary<string, JsonElement> args)
     {
@@ -62,9 +70,12 @@ public static class ToolArgumentRepair
             || props.ValueKind != JsonValueKind.Object)
             return null;
 
+        if (CheckNames(toolName, inputSchema, props, args) is { } nameProblem)
+            return nameProblem;
+
         foreach (var name in args.Keys.ToList())
         {
-            if (!props.TryGetProperty(name, out var schema)) continue;   // unknown names are the SDK's call
+            if (!props.TryGetProperty(name, out var schema)) continue;   // _meta, or an open schema's extras
 
             var (fixedValue, problem) = Fit(args[name], schema);
             if (problem is not null)
@@ -250,6 +261,239 @@ public static class ToolArgumentRepair
         schema.TryGetProperty("description", out var d) && d.ValueKind == JsonValueKind.String
             ? " (" + d.GetString()!.TrimEnd('.') + ".)"
             : "";
+
+    // ── names (OP2-376) ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// MCP's own reserved key. The protocol carries <c>_meta</c> in the request params, not in
+    /// <c>arguments</c>, and the SDK reads it from there; a client that nests it in the
+    /// arguments anyway is not asking the tool anything, so it is left alone, and never
+    /// folded onto a tool argument called <c>meta</c>.
+    /// </summary>
+    private const string ReservedMeta = "_meta";
+
+    /// <summary>
+    /// Renames separator and case variants of declared names in place, and refuses any
+    /// name the schema does not declare. Returns null when every name is now a declared one.
+    /// <para>
+    /// Not checked at all when the schema declares no properties (a tool that takes nothing
+    /// can only give the one answer, and some clients send a placeholder argument to such
+    /// tools) or when it explicitly allows extras (<c>additionalProperties</c> true or a
+    /// schema, <c>patternProperties</c>, or a non-false <c>unevaluatedProperties</c>). An
+    /// ABSENT <c>additionalProperties</c> is read as closed, not as JSON Schema's default of
+    /// open: the SDK never emits the keyword, and the handler behind the schema is a method
+    /// with fixed parameters, so an undeclared argument has nowhere to go but the floor.
+    /// </para>
+    /// </summary>
+    private static string? CheckNames(
+        string toolName, JsonElement inputSchema, JsonElement props, IDictionary<string, JsonElement> args)
+    {
+        var declared = props.EnumerateObject().Select(p => p.Name).ToList();
+        if (declared.Count == 0 || AllowsExtras(inputSchema)) return null;
+
+        var exact = new HashSet<string>(declared, StringComparer.Ordinal);
+        var byFolded = declared.GroupBy(Fold, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+        var unknown = new List<string>();
+        var ambiguous = new List<(string Given, List<string> Could)>();
+        var renames = new Dictionary<string, List<string>>(StringComparer.Ordinal);   // declared -> variants given
+
+        foreach (var given in args.Keys)
+        {
+            if (exact.Contains(given) || given == ReservedMeta) continue;
+
+            if (!byFolded.TryGetValue(Fold(given), out var matches)) unknown.Add(given);
+            else if (matches.Count > 1) ambiguous.Add((given, matches));
+            else
+            {
+                if (!renames.TryGetValue(matches[0], out var variants)) renames[matches[0]] = variants = [];
+                variants.Add(given);
+            }
+        }
+
+        var said = new List<string>();
+
+        if (unknown.Count > 0)
+            said.Add((unknown.Count == 1 ? "there is no argument " : "there are no arguments ")
+                     + string.Join(", ", unknown.Select(u => Quote(u) + SuggestionFor(u, declared))) + ".");
+
+        foreach (var (given, could) in ambiguous)
+            said.Add($"'{given}' could be {string.Join(" or ", could.Select(Quote))}; it is not clear which was meant.");
+
+        foreach (var (name, variants) in renames)
+        {
+            var given = args.ContainsKey(name) ? variants.Prepend(name).ToList() : variants;
+            if (given.Count > 1)
+                said.Add($"{JoinAnd(given.Select(Quote))} are the same argument, given {given.Count} times; send it once, as '{name}'.");
+        }
+
+        if (said.Count > 0)
+            return $"{toolName}: {string.Join(" ", said)} It takes: {string.Join(", ", declared)}."
+                   + " Nothing was done; call again with it corrected.";
+
+        foreach (var (name, variants) in renames)
+        {
+            var value = args[variants[0]];
+            args.Remove(variants[0]);
+            args[name] = value;
+        }
+        return null;
+    }
+
+    private static bool AllowsExtras(JsonElement schema)
+    {
+        static bool Open(JsonElement s, string keyword) =>
+            s.TryGetProperty(keyword, out var v) && v.ValueKind is not JsonValueKind.False;
+
+        return Open(schema, "additionalProperties")
+               || Open(schema, "unevaluatedProperties")
+               || schema.TryGetProperty("patternProperties", out var pp) && pp.ValueKind == JsonValueKind.Object
+                  && pp.EnumerateObject().Any();
+    }
+
+    /// <summary>Case and <c>_</c>/<c>-</c> separators removed: <c>issue_key</c>, <c>IssueKey</c>, <c>issue-key</c> → <c>issuekey</c>.</summary>
+    private static string Fold(string name) =>
+        new(name.Where(c => c is not ('_' or '-')).Select(char.ToLowerInvariant).ToArray());
+
+    private static string Quote(string s) => $"'{s}'";
+
+    private static string JoinAnd(IEnumerable<string> items)
+    {
+        var list = items.ToList();
+        return list.Count <= 1 ? string.Concat(list) : string.Join(", ", list[..^1]) + " and " + list[^1];
+    }
+
+    // ── suggestions: offered in the refusal, never applied ──────────────────
+
+    /// <summary>
+    /// Words that callers use for the same thing. Only ever used to SUGGEST a declared name in
+    /// a refusal; a synonym is a different word, and is never mapped.
+    /// </summary>
+    private static readonly string[][] SynonymGroups =
+    [
+        ["id", "key", "handle"],
+        ["count", "limit", "max", "top"],
+        ["connection", "account", "mailbox", "tenant"],
+        ["text", "body", "content"],
+        ["subject", "title", "summary"],
+        ["query", "q", "search"],
+        ["message", "mail", "email", "msg"],
+        ["ev", "event"],
+        ["to", "recipient", "recipients"],
+        ["repo", "repository"],
+        ["who", "invite", "attendees", "participants"],
+        ["minutes", "duration"],
+        ["start", "begin"],
+        ["end", "until"],
+    ];
+
+    private static readonly Dictionary<string, string[]> Synonyms = SynonymGroups
+        .SelectMany(g => g.Select(w => (w, g)))
+        .GroupBy(x => x.w, StringComparer.Ordinal)
+        .ToDictionary(x => x.Key, x => x.SelectMany(y => y.g).Distinct().ToArray(), StringComparer.Ordinal);
+
+    /// <summary>Trailing words that add nothing to which argument is meant: <c>folderName</c>, <c>messageId</c>, <c>maxResults</c>.</summary>
+    private static readonly HashSet<string> Droppable = new(StringComparer.Ordinal) { "id", "name", "handle", "results" };
+
+    /// <summary>" (did you mean 'x'?)", or "" when nothing is close enough to be worth saying.</summary>
+    private static string SuggestionFor(string given, IReadOnlyList<string> declared)
+    {
+        var picks = Suggest(given, declared);
+        return picks.Count == 0 ? "" : $" (did you mean {string.Join(" or ", picks.Select(Quote))}?)";
+    }
+
+    /// <summary>
+    /// The declared names closest to <paramref name="given"/>, best tier first: the same words
+    /// or their synonyms; then a small edit distance; then one name containing the other.
+    /// Empty when no tier finds anything, and at most two names, so it stays a hint.
+    /// </summary>
+    private static IReadOnlyList<string> Suggest(string given, IReadOnlyList<string> declared)
+    {
+        var folded = declared.Select(d => (Name: d, Folded: Fold(d))).ToList();
+        var g = Fold(given);
+        if (g.Length == 0) return [];
+
+        var forms = WordForms(Words(given));
+        var tier = folded.Where(d => forms.Contains(d.Folded)).Select(d => d.Name).ToList();
+
+        if (tier.Count == 0)
+        {
+            var best = folded.Select(d => (d.Name, Distance: Distance(g, d.Folded)))
+                .Where(x => x.Distance <= (Math.Min(g.Length, Fold(x.Name).Length) <= 4 ? 1 : 2))
+                .ToList();
+            if (best.Count > 0)
+            {
+                var min = best.Min(x => x.Distance);
+                tier = best.Where(x => x.Distance == min).Select(x => x.Name).ToList();
+            }
+        }
+
+        if (tier.Count == 0)
+            tier = folded.Where(d =>
+            {
+                var (shorter, longer) = d.Folded.Length <= g.Length ? (d.Folded, g) : (g, d.Folded);
+                return shorter.Length >= 4 && (longer.StartsWith(shorter, StringComparison.Ordinal)
+                                               || longer.EndsWith(shorter, StringComparison.Ordinal));
+            }).Select(d => d.Name).ToList();
+
+        return tier.Take(2).ToList();
+    }
+
+    /// <summary><c>maxResults</c>, <c>max_results</c>, <c>MAX-RESULTS</c> → max, results.</summary>
+    private static List<string> Words(string name)
+    {
+        var words = new List<string>();
+        var current = new System.Text.StringBuilder();
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            var boundary = c is '_' or '-' or ' '
+                           || char.IsUpper(c) && i > 0 && (char.IsLower(name[i - 1])
+                                                          || i + 1 < name.Length && char.IsLower(name[i + 1]) && char.IsUpper(name[i - 1]));
+            if (boundary && current.Length > 0) { words.Add(current.ToString()); current.Clear(); }
+            if (c is not ('_' or '-' or ' ')) current.Append(char.ToLowerInvariant(c));
+        }
+        if (current.Length > 0) words.Add(current.ToString());
+        return words;
+    }
+
+    /// <summary>Every folded spelling reachable by swapping words for synonyms, with or without a droppable last word.</summary>
+    private static HashSet<string> WordForms(List<string> words)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        var variants = new List<List<string>> { words };
+        if (words.Count > 1 && Droppable.Contains(words[^1])) variants.Add(words[..^1]);
+
+        foreach (var v in variants)
+        {
+            IEnumerable<string> acc = [""];
+            foreach (var w in v)
+            {
+                var options = Synonyms.TryGetValue(w, out var syn) ? syn : [w];
+                acc = acc.SelectMany(a => options.Select(o => a + o)).Take(256).ToList();
+            }
+            result.UnionWith(acc);
+        }
+        return result;
+    }
+
+    /// <summary>Edit distance counting an adjacent swap as one edit (optimal string alignment).</summary>
+    private static int Distance(string a, string b)
+    {
+        var d = new int[a.Length + 1, b.Length + 1];
+        for (var i = 0; i <= a.Length; i++) d[i, 0] = i;
+        for (var j = 0; j <= b.Length; j++) d[0, j] = j;
+        for (var i = 1; i <= a.Length; i++)
+        for (var j = 1; j <= b.Length; j++)
+        {
+            var cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + cost);
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+                d[i, j] = Math.Min(d[i, j], d[i - 2, j - 2] + 1);
+        }
+        return d[a.Length, b.Length];
+    }
 
     private static JsonElement Element<T>(T value) => JsonSerializer.SerializeToElement(value);
 }
