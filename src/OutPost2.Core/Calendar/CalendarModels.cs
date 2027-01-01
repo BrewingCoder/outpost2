@@ -143,8 +143,11 @@ public sealed record OutgoingEvent
 
     public string? Location { get; init; }
 
-    /// <summary>Markdown, converted and sanitised before it goes out, as mail bodies are.</summary>
+    /// <summary>Markdown, converted and sanitised before it goes out, as mail bodies are — unless <see cref="BodyFormat"/> says otherwise.</summary>
     public string? Body { get; init; }
+
+    /// <summary>How <see cref="Body"/> is written, as for mail (OP2-306): the invitation is mail too.</summary>
+    public Mail.MailBodyFormat BodyFormat { get; init; } = Mail.MailBodyFormat.Markdown;
 
     /// <summary>Ask Graph to attach a Teams meeting.</summary>
     public bool IsOnlineMeeting { get; init; }

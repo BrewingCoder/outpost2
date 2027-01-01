@@ -236,12 +236,16 @@ public sealed class CalendarTools(
         [Description("Who to invite, comma separated email addresses. Omit for an appointment just for you.")] string? invite = null,
         [Description("Who to invite as optional, comma separated.")] string? optional = null,
         [Description("Where, or a room name.")] string? location = null,
-        [Description("Notes for the invitation. Markdown is supported.")] string? body = null,
+        [Description("Notes for the invitation. Markdown unless bodyFormat says otherwise.")] string? body = null,
         [Description("Attach a Teams meeting link.")] bool online = false,
         [Description("Mark the time as free rather than busy — for a reminder or a hold.")] bool free = false,
         [Description("Which connection, e.g. 'work'. Required when more than one could be used.")] string? connection = null,
+        [Description("How the notes are written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
+        if (MailTools.BodyFormatProblem(bodyFormat, out var format, "Nothing was created.") is { } badFormat)
+            return badFormat;
+
         // isWrite: true. Inviting people names an identity to every recipient, and there
         // is no unsending it — so an ambiguous calendar asks rather than guessing.
         var resolution = ConnectionResolver.Resolve(
@@ -289,6 +293,7 @@ public sealed class CalendarTools(
                 OptionalAttendees = opt,
                 Location = location,
                 Body = body,
+                BodyFormat = format,
                 IsOnlineMeeting = online,
                 ShowAs = free ? Availability.Free : Availability.Busy,
             }, ct);

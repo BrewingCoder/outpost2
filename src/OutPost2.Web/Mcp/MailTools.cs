@@ -565,17 +565,19 @@ public sealed partial class MailTools(
     }
 
     [McpServerTool(Name = "send_mail", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = true)]
-    [Description("Send a NEW email. To answer one you have been reading, use reply_mail instead. Body may use Markdown. Always name the connection to send from.")]
+    [Description("Send a NEW email. To answer one you have been reading, use reply_mail instead. Body may use Markdown, or set bodyFormat to send plain text or your own HTML. Always name the connection to send from.")]
     public async Task<string> SendMail(
         [Description("Recipient addresses, comma separated.")] string to,
         [Description("Subject line.")] string subject,
-        [Description("Body. Markdown is supported.")] string body,
+        [Description("Body. Markdown unless bodyFormat says otherwise.")] string body,
         [Description("Which connection to send from, e.g. 'work'. Required when more than one could send.")] string? connection = null,
         [Description("CC addresses, comma separated.")] string? cc = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes exactly as written, as plain text — use it for source code, logs or anything whose spacing matters.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (ImportanceProblem(importance, out var level) is { } bad) return bad;
+        if (BodyFormatProblem(bodyFormat, out var format) is { } badFormat) return badFormat;
 
         // isWrite: true. An ambiguous send ASKS rather than using the default — you cannot
         // unsend, and the recipient sees whichever identity we guessed.
@@ -601,7 +603,7 @@ public sealed partial class MailTools(
         {
             await mail.SendAsync(c, new OutgoingMail
             {
-                To = recipients, Cc = Split(cc), Subject = subject, Body = body, IsHtml = true,
+                To = recipients, Cc = Split(cc), Subject = subject, Body = body, Format = format,
                 Importance = level,
             }, ct);
 
@@ -615,15 +617,17 @@ public sealed partial class MailTools(
     [Description("Reply to a message, keeping the thread and quoting the original. Pass the handle from the listing. Set replyAll to include everyone who was copied. Use addTo or addCc to bring someone else in, and drop to take a wrong address off before it goes — read_mail shows who is on the thread.")]
     public async Task<string> ReplyMail(
         [Description("The handle from the listing, e.g. 'a7kq'.")] string message,
-        [Description("What to say. Markdown is supported. Goes above the quoted original.")] string body,
+        [Description("What to say. Markdown unless bodyFormat says otherwise. Goes above the quoted original.")] string body,
         [Description("Reply to everyone on the thread rather than just the sender.")] bool replyAll = false,
         [Description("Extra addresses to put on the To line, comma separated.")] string? addTo = null,
         [Description("Extra addresses to copy in, comma separated.")] string? addCc = null,
         [Description("Addresses or names already on the thread to take off, comma separated. Must match exactly what read_mail showed; nothing is sent if one matches nobody.")] string? drop = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes in exactly as written, never rendered — use it for source code or anything whose spacing matters. The quoted original below it stays as it was.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (ImportanceProblem(importance, out var level) is { } bad) return bad;
+        if (BodyFormatProblem(bodyFormat, out var format) is { } badFormat) return badFormat;
 
         // The thread decides which mailbox and which identity, so there is nothing for the
         // resolver to ask about and the capabilities are the only gate. Both of them:
@@ -643,7 +647,7 @@ public sealed partial class MailTools(
         try
         {
             var sent = await mail.SendReplyAsync(
-                c, item.ItemId, replyAll ? ReplyKind.All : ReplyKind.Sender, body, null, edit, level, ct);
+                c, item.ItemId, replyAll ? ReplyKind.All : ReplyKind.Sender, body, null, edit, level, format, ct);
 
             // Read back who it ACTUALLY went to rather than what was asked for. When
             // recipients were edited that is the only confirmation the user gets that the
@@ -667,11 +671,13 @@ public sealed partial class MailTools(
     public async Task<string> ForwardMail(
         [Description("The handle from the listing, e.g. 'a7kq'.")] string message,
         [Description("Who to forward it to, comma separated.")] string to,
-        [Description("A note to put above the forwarded message. Markdown is supported.")] string? body = null,
+        [Description("A note to put above the forwarded message. Markdown unless bodyFormat says otherwise.")] string? body = null,
         [Description("Importance: 'high' for Outlook's red exclamation mark and High Importance label, 'low', or 'normal' (the default). Only set it when the user asked.")] string? importance = null,
+        [Description("How the body is written: 'markdown' (the default) is rendered to HTML; 'text' goes in exactly as written, never rendered — use it for source code or anything whose spacing matters. The quoted original below it stays as it was.")] string? bodyFormat = null,
         CancellationToken ct = default)
     {
         if (ImportanceProblem(importance, out var level) is { } bad) return bad;
+        if (BodyFormatProblem(bodyFormat, out var format) is { } badFormat) return badFormat;
 
         // Both: sending is obvious, filing is not — Graph composes a threaded reply as a
         // draft in the mailbox before sending it.
@@ -685,7 +691,7 @@ public sealed partial class MailTools(
         try
         {
             var sent = await mail.SendReplyAsync(
-                c, item.ItemId, ReplyKind.Forward, body ?? "", recipients, null, level, ct);
+                c, item.ItemId, ReplyKind.Forward, body ?? "", recipients, null, level, format, ct);
 
             return $"Forwarded \"{Untrusted.Scrub(sent.Subject)}\" to {Who(sent.To)} from {c.Label}{Marked(level, c.Provider)}.";
         }
@@ -1649,7 +1655,7 @@ public sealed partial class MailTools(
     }
 
     [McpServerTool(Name = "list_attachments", ReadOnly = true, OpenWorld = true)]
-    [Description("List the attachments on a message. Pass the handle from the listing, or the number.")]
+    [Description("List the attachments on a message, including images embedded in the body (marked inline, listed after the ordinary attachments). Pass the handle from the listing, or the number. Any of them can be read or saved by number.")]
     public async Task<string> ListAttachments(
         [Description("The handle from the listing, or the number shown beside it.")] string message,
         CancellationToken ct = default)
@@ -1661,17 +1667,48 @@ public sealed partial class MailTools(
         var items = await mail.ListAttachmentsAsync(c, item.ItemId, ct);
         if (items.Count == 0) return "That message has no attachments.";
 
-        var sb = new StringBuilder($"{items.Count} attachment{(items.Count == 1 ? "" : "s")}:\n");
+        var sb = new StringBuilder(AttachmentHeadline(items) + "\n");
         var n = 1;
         foreach (var a in items)
         {
             sb.Append($"{n++}. {Untrusted.Scrub(a.Name)} ({a.HumanSize})");
             if (a.IsLink) sb.Append(" — a cloud link, not a file");
             else if (a.IsEmbeddedItem) sb.Append(" — an embedded message");
-            else if (extractor.CanExtract(a.Name, a.ContentType)) sb.Append(" — I can read this");
+            else
+            {
+                // Said on the line, so "inline" is never something a caller has to infer
+                // from where in the list an item sits (OP2-297).
+                if (a.IsInline)
+                    sb.Append(" — inline in the body")
+                      .Append(a.ContentId is { } cid ? $" (cid:{Untrusted.Scrub(cid)})" : "");
+                if (extractor.CanExtract(a.Name, a.ContentType))
+                    sb.Append(a.IsInline ? ", and I can read this" : " — I can read this");
+            }
             sb.AppendLine();
         }
         return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// The first line of a listing. Unchanged when there is nothing inline, so an ordinary
+    /// message reads exactly as it did; otherwise it says how many are in the body, and when
+    /// that is all there is it says so rather than "no attachments" (OP2-297) — the answer
+    /// that used to make an agent tell its user the picture did not exist.
+    /// </summary>
+    public static string AttachmentHeadline(IReadOnlyList<MailAttachment> items)
+    {
+        var inline = items.Where(a => a.IsInline).ToList();
+        var files = items.Count - inline.Count;
+        var attached = $"{files} attachment{(files == 1 ? "" : "s")}";
+        if (inline.Count == 0) return attached + ":";
+
+        var what = inline.All(a => a.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            ? "image" : "item";
+        var embedded = $"{inline.Count} inline {what}{(inline.Count == 1 ? "" : "s")} embedded in the body";
+
+        return files == 0
+            ? $"No attachments as such, but {embedded}:"
+            : $"{attached}, and {embedded}:";
     }
 
     /// <summary>
@@ -1768,13 +1805,14 @@ public sealed partial class MailTools(
     }
 
     [McpServerTool(Name = "save_attachment", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = true)]
-    [Description("Save the ORIGINAL file of an attachment — byte for byte, any type — to disk on the machine you are running on. Use this rather than read_attachment when the file itself is wanted, not its text. This server cannot write to your filesystem, so it returns a one-use download link per file and the exact command to fetch it into 'directory'; you run the command. Pass the message handle and the attachment number, or all=true for every attachment on the message.")]
+    [Description("Save the ORIGINAL file of an attachment — byte for byte, any type — to disk on the machine you are running on. Use this rather than read_attachment when the file itself is wanted, not its text. This server cannot write to your filesystem, so it returns a one-use download link per file and the exact command to fetch it into 'directory'; you run the command. Pass the message handle and the attachment number, or all=true for every attachment on the message. Images embedded in the body are listed by list_attachments and can be saved by number like any other; all=true leaves them out unless includeInline is true or they are all the message has.")]
     public async Task<string> SaveAttachment(
         [Description("The message handle from the listing, or the number shown beside it.")] string message,
         [Description("Which attachment: its number from list_attachments, e.g. '2', or its filename. Defaults to the first. Ignored when all is true.")] string? attachment = null,
         [Description("Alias for attachment, kept because it is what callers already pass.")] int? attachmentNumber = null,
         [Description("Every attachment on the message in one call.")] bool all = false,
         [Description("The directory on YOUR machine to save into, e.g. 'C:/archive/2026/acme' or '/home/me/records'. Must be a full path — '~' is refused because it does not expand on Windows. Created if missing. Omit to save into the current directory.")] string? directory = null,
+        [Description("With all, also save the images embedded in the body (signature logos, pasted screenshots). Ignored without all; name an inline one by its number instead.")] bool includeInline = false,
         CancellationToken ct = default)
     {
         var problem = DirectoryProblem(directory);
@@ -1790,7 +1828,20 @@ public sealed partial class MailTools(
             if (items.Count == 0) return "That message has no attachments.";
 
             List<int> chosen;
-            if (all) chosen = Enumerable.Range(0, items.Count).ToList();
+            var inlineLeftOut = 0;
+            if (all)
+            {
+                // Every ordinary attachment, as all always meant. Images in the body only
+                // when asked for (OP2-297): all of them is usually a set of signature logos
+                // the caller did not want written to disk. But when they are all there is,
+                // they are what "every attachment" must mean.
+                chosen = Enumerable.Range(0, items.Count).ToList();
+                if (!includeInline && items.Any(a => !a.IsInline))
+                {
+                    inlineLeftOut = items.Count(a => a.IsInline);
+                    chosen = chosen.Where(i => !items[i].IsInline).ToList();
+                }
+            }
             else
             {
                 var (i, cannot) = PickAttachment(items, attachment ?? attachmentNumber?.ToString());
@@ -1812,6 +1863,10 @@ public sealed partial class MailTools(
                 else if (a.IsEmbeddedItem) skipped.Add($"{i + 1}. {Untrusted.Scrub(a.Name)} — an embedded message rather than a file.");
                 else wanted.Add((i + 1, a, safeNames[i]));
             }
+
+            if (inlineLeftOut > 0)
+                skipped.Add($"{inlineLeftOut} inline image{(inlineLeftOut == 1 ? "" : "s")} embedded in the body — "
+                          + "pass includeInline=true with all, or name one by its number from list_attachments.");
 
             if (wanted.Count == 0)
                 return "Nothing there can be saved as a file:\n" + string.Join("\n", skipped);
@@ -1930,6 +1985,26 @@ public sealed partial class MailTools(
         return parsed is null
             ? $"I don't know the importance \"{said}\". It can be high, normal or low. Nothing was sent."
             : null;
+    }
+
+    /// <summary>
+    /// Reads the body format a caller asked for, or says why it cannot (OP2-306). Refused
+    /// rather than defaulted: a caller asking for plain text is usually protecting something
+    /// rendering would break, and quietly rendering it as Markdown is exactly that breakage.
+    /// </summary>
+    public static string? BodyFormatProblem(string? said, out MailBodyFormat format, string nothing = "Nothing was sent.")
+    {
+        var parsed = MailBodyFormats.Parse(said);
+        format = parsed ?? MailBodyFormat.Markdown;
+        if (parsed is not null) return null;
+
+        // Asked for by name, so said by name: raw HTML is left out on purpose, not forgotten.
+        var t = (said ?? "").Trim();
+        if (t.Equals("html", StringComparison.OrdinalIgnoreCase) || t.Equals("text/html", StringComparison.OrdinalIgnoreCase))
+            return "Raw HTML bodies aren't accepted: Markdown is rendered to a safe subset of HTML "
+                   + $"(bold, italics, lists, links, code), so write the body in Markdown, or as text. {nothing}";
+
+        return $"I don't know the body format \"{Untrusted.Scrub(said ?? "")}\". It can be {MailBodyFormats.Valid}. {nothing}";
     }
 
     /// <summary>Read back with the confirmation, so "it went out flagged" is something the user was told rather than assumed.</summary>

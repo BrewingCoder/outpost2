@@ -15,7 +15,10 @@ public sealed record SendMailPayload(
     string Body,
     IReadOnlyList<Guid> AttachmentIds,
     // Defaulted so a payload queued before OP2-276 still reads, as normal importance.
-    Core.Mail.MailImportance Importance = Core.Mail.MailImportance.Normal);
+    Core.Mail.MailImportance Importance = Core.Mail.MailImportance.Normal,
+    // Likewise for OP2-306: a payload queued before it reads as Markdown, which is what it
+    // was always sent as.
+    Core.Mail.MailBodyFormat BodyFormat = Core.Mail.MailBodyFormat.Markdown);
 
 /// <summary>
 /// Payload for a <see cref="JobKind.ClearMail"/> job (OP2-231).

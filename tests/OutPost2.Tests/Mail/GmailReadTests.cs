@@ -444,6 +444,19 @@ public sealed class GmailReadTests
     }
 
     [Fact]
+    public async Task An_inline_image_that_was_already_listed_keeps_its_number_and_is_now_marked_inline()
+    {
+        // OP2-297. A filename got an inline image listed before; it stays where it was, so
+        // a caller's "attachment 2" still means the same file, and only gains the flag.
+        var (mail, _) = Build(_ => Full(Mixed("ANGjdJ-first")));
+
+        var list = await mail.ListAttachmentsAsync(Personal, "18c1");
+
+        Assert.Equal(["1", "2", "3"], list.Select(a => a.Id));
+        Assert.Equal([false, true, false], list.Select(a => a.IsInline));
+    }
+
+    [Fact]
     public async Task A_mixed_message_reads_its_own_text_not_the_forwarded_ones()
     {
         var (mail, _) = Build(_ => Full(Mixed("ANGjdJ-first")));

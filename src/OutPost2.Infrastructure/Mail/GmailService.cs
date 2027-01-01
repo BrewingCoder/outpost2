@@ -371,7 +371,9 @@ public sealed partial class GmailService(
             ReceivedAt = Received(m),
             SentAt = ParseDate(h.GetValueOrDefault("date")),
             IsRead = !(m.LabelIds ?? []).Contains("UNREAD"),
-            HasAttachments = Attachments(m.Payload).Count > 0,
+            // Ordinary attachments only, as before — an image in the body is not what
+            // "has attachments" means, and Graph's flag does not count one either (OP2-297).
+            HasAttachments = Walk(m.Payload).Any(IsAttachment),
             Importance = ImportanceOf(h),
             Body = HtmlToText.TrimSignature(text),
 
@@ -491,19 +493,92 @@ public sealed partial class GmailService(
     /// Every part that is an attachment, identified by its MIME part id (stable) rather than
     /// Gmail's attachment id (not). An attached message (<c>message/rfc822</c>) is reported
     /// as an embedded item, as on the Graph side.
+    /// <para>
+    /// Then the inline parts that were not counted before (OP2-297): an image the HTML
+    /// shows by <c>cid:</c> and that carries no filename was invisible, so the picture a
+    /// sender pasted into the body could not be reached and the message looked as if it had
+    /// none. Those come last, so everything listed before keeps its number.
+    /// </para>
     /// </summary>
-    public static IReadOnlyList<MailAttachment> Attachments(GPart? root) =>
-        Walk(root)
-            .Where(IsAttachment)
+    public static IReadOnlyList<MailAttachment> Attachments(GPart? root)
+    {
+        var parts = Walk(root).ToList();
+        return parts.Where(IsAttachment)
+            .Concat(parts.Where(p => !IsAttachment(p) && IsInlineContent(p)))
             .Select(p => new MailAttachment
             {
                 Id = p.PartId ?? "",
-                Name = Decode(p.Filename) is { Length: > 0 } n ? n : "attachment",
+                Name = Decode(p.Filename) is { Length: > 0 } n ? n
+                    : IsAttachment(p) ? "attachment"
+                    : InlineName(p),
                 ContentType = p.MimeType ?? "application/octet-stream",
                 SizeBytes = p.Body?.Size ?? 0,
                 IsEmbeddedItem = string.Equals(p.MimeType, "message/rfc822", StringComparison.OrdinalIgnoreCase),
+                IsInline = IsInline(p),
+                ContentId = ContentIdOf(p),
             })
             .ToList();
+    }
+
+    /// <summary>
+    /// Shown in the body rather than attached beside it: marked inline, or carrying a
+    /// Content-ID with no disposition saying otherwise — the shape of an image inside
+    /// multipart/related.
+    /// </summary>
+    private static bool IsInline(GPart p)
+    {
+        var disposition = Headers(p).GetValueOrDefault("content-disposition") ?? "";
+        if (disposition.StartsWith("inline", StringComparison.OrdinalIgnoreCase)) return true;
+        if (disposition.StartsWith("attachment", StringComparison.OrdinalIgnoreCase)) return false;
+        return ContentIdOf(p) is not null;
+    }
+
+    /// <summary>
+    /// An inline part with content of its own that is not one of the message's text bodies.
+    /// Text bodies are left out by type: some clients mark the body itself inline, and the
+    /// body is not an attachment however it is labelled.
+    /// </summary>
+    private static bool IsInlineContent(GPart p)
+    {
+        if (p.Parts is { Count: > 0 } || p.MimeType?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) == true)
+            return false;
+        if (p.Body is null || (p.Body.Data is null && p.Body.AttachmentId is null)) return false;
+
+        var type = p.MimeType?.ToLowerInvariant();
+        if (type is "text/plain" or "text/html") return false;
+
+        return IsInline(p);
+    }
+
+    /// <summary>The Content-ID without its angle brackets, or null when there is none.</summary>
+    private static string? ContentIdOf(GPart p) =>
+        Headers(p).GetValueOrDefault("content-id")?.Trim().Trim('<', '>').Trim() is { Length: > 0 } id ? id : null;
+
+    /// <summary>
+    /// A name for an inline part that came without a filename: the Content-Type's own
+    /// <c>name</c> if it has one, else something that says what it is with the right
+    /// extension, so a saved copy opens. Saving makes it safe and distinct.
+    /// </summary>
+    private static string InlineName(GPart p)
+    {
+        var named = ContentTypeNameRx().Match(Headers(p).GetValueOrDefault("content-type") ?? "");
+        if (named.Success && Decode(named.Groups[1].Value) is { Length: > 0 } n) return n;
+
+        var type = (p.MimeType ?? "").ToLowerInvariant();
+        var slash = type.IndexOf('/');
+        var sub = slash >= 0 ? type[(slash + 1)..] : "";
+        var ext = sub switch
+        {
+            "jpeg" or "pjpeg" => ".jpg",
+            "svg+xml" => ".svg",
+            _ when sub.Length is > 0 and <= 5 && sub.All(char.IsAsciiLetterOrDigit) => "." + sub,
+            _ => ".bin",
+        };
+        return (type.StartsWith("image/", StringComparison.Ordinal) ? "inline image" : "inline part") + ext;
+    }
+
+    [GeneratedRegex(@"(?:^|;)\s*name\s*=\s*""?([^"";]+)""?", RegexOptions.IgnoreCase)]
+    private static partial Regex ContentTypeNameRx();
 
     /// <summary>
     /// A part is an attachment if it has a filename, or Gmail stored its body separately and
@@ -617,12 +692,9 @@ public sealed partial class GmailService(
 
     public async Task SendAsync(Connection connection, OutgoingMail mail, CancellationToken ct = default)
     {
-        var html = mail.IsHtml ? MarkdownToHtml.Render(mail.Body) : "<div style=\"white-space:pre-wrap\">"
-            + WebUtility.HtmlEncode(mail.Body) + "</div>";
-
         var message = GmailMime.Compose(connection.AccountIdentifier,
             mail.To.Select(MailService.ParseRecipient), mail.Cc.Select(MailService.ParseRecipient),
-            mail.Subject, html, mail.Importance);
+            mail.Subject, GmailMime.BodyOf(mail.Body, mail.Format), mail.Importance);
 
         using var http = await ClientAsync(connection, ct, sending: true);
         await SendRawAsync(http, connection, message, threadId: null, log, ct);
@@ -632,7 +704,8 @@ public sealed partial class GmailService(
 
     public async Task<ReplySent> SendReplyAsync(Connection connection, string messageId, ReplyKind kind, string markdownBody,
         IReadOnlyList<string>? forwardTo = null, RecipientEdit? edit = null,
-        MailImportance importance = MailImportance.Normal, CancellationToken ct = default)
+        MailImportance importance = MailImportance.Normal, MailBodyFormat format = MailBodyFormat.Markdown,
+        CancellationToken ct = default)
     {
         using var http = await ClientAsync(connection, ct, sending: true);
 
@@ -677,7 +750,9 @@ public sealed partial class GmailService(
             : [];
 
         var subject = GmailMime.Subject(kind, original.Subject);
-        var html = GmailMime.WithOriginal(MarkdownToHtml.Render(markdownBody), kind, original);
+        // HTML whatever the caller wrote in, because the quoted original is; text is escaped
+        // and keeps its spacing rather than being rendered (OP2-306).
+        var html = GmailMime.WithOriginal(MailBody.AsHtml(markdownBody, format), kind, original);
 
         var message = GmailMime.Compose(connection.AccountIdentifier, plan.To, plan.Cc, subject, html, importance,
             carried,

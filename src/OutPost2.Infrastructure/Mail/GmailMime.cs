@@ -27,6 +27,32 @@ public static class GmailMime
         IEnumerable<MailRecipient> to, IEnumerable<MailRecipient> cc,
         string subject, string html, MailImportance importance,
         IEnumerable<MimeEntity>? attachments = null,
+        string? inReplyTo = null, string? references = null) =>
+        Compose(fromAddress, to, cc, subject, HtmlBody(html), importance, attachments, inReplyTo, references);
+
+    /// <summary>
+    /// The body for what the caller wrote, in the format they wrote it in (OP2-306). Text
+    /// is a single text/plain part, exactly as written — no HTML, and so no alternative to
+    /// drift from it. Markdown goes as HTML with a plain-text alternative.
+    /// </summary>
+    public static MimeEntity BodyOf(string body, MailBodyFormat format) =>
+        format == MailBodyFormat.Text
+            ? new TextPart("plain") { Text = body }
+            : HtmlBody(MailBody.AsHtml(body, format));
+
+    /// <summary>HTML with the plain-text alternative clients that cannot show HTML, and spam filters, want.</summary>
+    public static MimeEntity HtmlBody(string html) => new MultipartAlternative
+    {
+        new TextPart("plain") { Text = HtmlToText.Convert(html) },
+        new TextPart("html") { Text = html },
+    };
+
+    /// <summary>A message with the body already built, then any attachments.</summary>
+    public static MimeMessage Compose(
+        string? fromAddress,
+        IEnumerable<MailRecipient> to, IEnumerable<MailRecipient> cc,
+        string subject, MimeEntity body, MailImportance importance,
+        IEnumerable<MimeEntity>? attachments = null,
         string? inReplyTo = null, string? references = null)
     {
         var message = new MimeMessage();
@@ -56,12 +82,6 @@ public static class GmailMime
                 message.Headers.Replace("X-Priority", "5 (Lowest)");
                 break;
         }
-
-        var body = new MultipartAlternative
-        {
-            new TextPart("plain") { Text = HtmlToText.Convert(html) },
-            new TextPart("html") { Text = html },
-        };
 
         var files = attachments?.ToList() ?? [];
         if (files.Count == 0)

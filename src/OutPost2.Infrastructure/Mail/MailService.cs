@@ -47,6 +47,7 @@ public interface IMailService
         Connection connection, string messageId, ReplyKind kind, string markdownBody,
         IReadOnlyList<string>? forwardTo = null, RecipientEdit? edit = null,
         MailImportance importance = MailImportance.Normal,
+        MailBodyFormat format = MailBodyFormat.Markdown,
         CancellationToken ct = default);
 
     /// <summary>
@@ -400,10 +401,9 @@ public sealed class MailService(
 
         // HTML by default. The model writes Markdown, which we convert and sanitise
         // server-side rather than asking it to emit HTML — more reliable, and it means we
-        // control exactly which tags go out under the user's name.
-        var (contentType, content) = mail.IsHtml
-            ? ("HTML", MarkdownToHtml.Render(mail.Body))
-            : ("Text", mail.Body);
+        // control exactly which tags go out under the user's name. A caller can ask for
+        // plain text or its own HTML instead (OP2-306).
+        var (contentType, content) = MailBody.ForGraph(mail.Body, mail.Format);
 
         var payload = new
         {
@@ -490,6 +490,7 @@ public sealed class MailService(
         Connection connection, string messageId, ReplyKind kind, string markdownBody,
         IReadOnlyList<string>? forwardTo = null, RecipientEdit? edit = null,
         MailImportance importance = MailImportance.Normal,
+        MailBodyFormat format = MailBodyFormat.Markdown,
         CancellationToken ct = default)
     {
         using var http = await ClientAsync(connection, ct);
@@ -546,8 +547,11 @@ public sealed class MailService(
             {
                 ["body"] = new
                 {
+                    // HTML whatever the caller wrote in: the quoted thread Graph composed
+                    // is HTML, and the new text goes above it (OP2-306 — text is escaped
+                    // and keeps its spacing rather than being rendered).
                     contentType = "HTML",
-                    content = Prepend(MarkdownToHtml.Render(markdownBody), draft.Body?.Content),
+                    content = Prepend(MailBody.AsHtml(markdownBody, format), draft.Body?.Content),
                 },
             };
 
@@ -1488,9 +1492,17 @@ public sealed class MailService(
         var page = await http.GetFromJsonAsync<GraphList<GraphAttachment>>(q, ct);
 
         return (page?.Value ?? [])
-            // Inline images are attachments as far as Graph is concerned. Listing them
-            // would make every HTML newsletter look like it has fourteen attachments.
-            .Where(a => !a.IsInline)
+            // Inline images are listed too, marked as such (OP2-297). They used to be left
+            // out so a newsletter would not look like it had fourteen attachments — but then
+            // a picture pasted into the body could not be reached at all, and a message whose
+            // only image was inline read as having none. They come after the ordinary ones,
+            // so those keep the numbers they always had. OrderBy is stable: within each
+            // group, Graph's own order stands.
+            //
+            // No contentId: it lives on fileAttachment, not on the attachment base type this
+            // $select is against, and asking for it there risks Graph refusing the whole
+            // listing. The flag is what a caller needs to tell them apart.
+            .OrderBy(a => a.IsInline)
             .Select(a => new MailAttachment
             {
                 Id = a.Id,
@@ -1503,6 +1515,7 @@ public sealed class MailService(
                 // distinguished rather than failing mysteriously.
                 IsLink = a.ODataType?.Contains("referenceAttachment", StringComparison.OrdinalIgnoreCase) == true,
                 IsEmbeddedItem = a.ODataType?.Contains("itemAttachment", StringComparison.OrdinalIgnoreCase) == true,
+                IsInline = a.IsInline,
             })
             .ToList();
     }

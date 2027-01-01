@@ -254,14 +254,59 @@ public sealed record OutgoingMail
     public IReadOnlyList<string> Cc { get; init; } = [];
     public required string Subject { get; init; }
 
-    /// <summary>Markdown when <see cref="IsHtml"/>; converted and sanitised before sending.</summary>
+    /// <summary>In the format <see cref="Format"/> says: Markdown unless the caller asked otherwise.</summary>
     public required string Body { get; init; }
 
-    /// <summary>Defaults to HTML: most corporate mail is, and plain text looks like a 1998 utility.</summary>
-    public bool IsHtml { get; init; } = true;
+    /// <summary>
+    /// How <see cref="Body"/> is written, and so how it goes out (OP2-306). Markdown by
+    /// default, rendered to HTML: most corporate mail is HTML, and plain text looks like a
+    /// 1998 utility. But rendering is wrong for text whose every character matters, such as
+    /// source code, so a caller can ask for it to go exactly as written.
+    /// </summary>
+    public MailBodyFormat Format { get; init; } = MailBodyFormat.Markdown;
 
     /// <summary>Outlook's importance marker (OP2-276). Normal unless somebody asked.</summary>
     public MailImportance Importance { get; init; } = MailImportance.Normal;
+}
+
+/// <summary>
+/// How a body the caller wrote is to be sent (OP2-306).
+/// <para>
+/// Markdown was the only option, and rendering is lossy for anything whose layout is the
+/// content: a message of source code arrived garbled, and the workaround was to attach it
+/// as a .txt file.
+/// </para>
+/// </summary>
+public enum MailBodyFormat
+{
+    /// <summary>Rendered to a safe subset of HTML by Outpost. The default, and what every caller got before.</summary>
+    Markdown,
+
+    /// <summary>Sent as plain text, exactly as written. No conversion of any kind.</summary>
+    Text,
+
+    // No raw HTML, on purpose. Markdown is rendered by escaping everything and then allowing
+    // a small safe subset (OP2-8), so a body an injected instruction steered cannot carry
+    // tracking images, forms, hidden text or a link whose text and target disagree. A raw
+    // HTML format would hand all of that back; OP2-306 asked only for plain text.
+}
+
+public static class MailBodyFormats
+{
+    /// <summary>The values a caller can pass, for a refusal to list.</summary>
+    public const string Valid = "markdown (the default) or text";
+
+    /// <summary>
+    /// What a caller asked for, as a format. Null for anything not recognised, so the send
+    /// can be refused rather than quietly rendered as Markdown — the very thing a caller
+    /// asking for "plain" was trying to avoid.
+    /// </summary>
+    public static MailBodyFormat? Parse(string? said) => (said ?? "").Trim().ToLowerInvariant() switch
+    {
+        "" or "markdown" or "md" or "default" => MailBodyFormat.Markdown,
+        "text" or "plain" or "plaintext" or "plain text" or "txt" or "text/plain" => MailBodyFormat.Text,
+        _ => null,
+    };
 }
 
 /// <summary>

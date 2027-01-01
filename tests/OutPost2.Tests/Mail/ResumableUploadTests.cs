@@ -100,7 +100,7 @@ public class ResumableUploadTests
 
     private static Core.Mail.OutgoingMail Mail() => new()
     {
-        To = ["someone@example.com"], Cc = [], Subject = "here it is", Body = "see attached", IsHtml = false,
+        To = ["someone@example.com"], Cc = [], Subject = "here it is", Body = "see attached", Format = Core.Mail.MailBodyFormat.Text,
     };
 
     private static HttpResponseMessage Json(HttpStatusCode code, string body) => new(code)
