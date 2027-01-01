@@ -147,11 +147,13 @@ public sealed class ToolArgumentRepairTests
     }
 
     [Fact]
-    public void Arguments_the_schema_does_not_name_are_left_to_the_SDK()
+    public void Arguments_the_schema_does_not_name_are_refused_not_left_to_the_SDK()
     {
+        // They used to be passed over here and dropped by the SDK's binder (OP2-376); the
+        // naming rules have their own tests in ToolArgumentNameTests.
         var (problem, args) = Run("""{"unknown":{"x":1}}""");
 
-        Assert.Null(problem);
+        Assert.StartsWith("probe: there is no argument 'unknown'", problem);
         Assert.Equal("""{"x":1}""", args["unknown"].GetRawText());
     }
 

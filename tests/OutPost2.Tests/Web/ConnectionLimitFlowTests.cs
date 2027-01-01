@@ -558,6 +558,89 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
         Assert.Equal(before, _factory.YouTrack.Created.Count);
     }
 
+    /// <summary>
+    /// OP2-376, the way OP2-300 happened: an argument list_mail does not declare used to be
+    /// dropped by the SDK, and the Inbox came back as if it had been asked for. Now the call
+    /// is refused before the tool runs, so no mailbox is read at all.
+    /// </summary>
+    [SkippableFact]
+    public async Task List_mail_with_an_unknown_argument_is_refused_and_reads_nothing()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (access, _, _) = await ConsentAsync("personal");
+        using var mcp = await McpAsync(access);
+        int Reads() { lock (_factory.Mail.Stub.Calls) return _factory.Mail.Stub.Calls.Count; }
+        var before = Reads();
+
+        var said = await mcp.CallAsync("list_mail", new { connection = "personal", folderName = "Sent Items", max = 3 });
+
+        Assert.Equal(
+            "ERROR: list_mail: there are no arguments 'folderName' (did you mean 'folder'?), 'max' (did you mean 'count' or 'limit'?). " +
+            "It takes: connection, folder, unreadOnly, count, limit. Nothing was done; call again with it corrected.",
+            said);
+        // Not one call on the mail service, for any mailbox. (Touched() would not do: the
+        // fixture is shared, and another test may already have listed this mailbox.)
+        Assert.Equal(before, Reads());
+    }
+
+    /// <summary>A case or separator variant reaches the tool under its declared name (OP2-376).</summary>
+    [SkippableFact]
+    public async Task List_mail_takes_a_case_variant_of_its_arguments_over_MCP()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (access, _, _) = await ConsentAsync("personal");
+        using var mcp = await McpAsync(access);
+        var personal = (await ConnectionAsync("personal")).Id;
+
+        await mcp.CallAsync("list_mail", new Dictionary<string, object>
+        {
+            ["Connection"] = "personal", ["unread_only"] = true, ["LIMIT"] = 3,
+        });
+
+        object?[] call;
+        lock (_factory.Mail.Stub.Calls)
+            call = _factory.Mail.Stub.Calls.Last(c => c.Name == "ListAsync"
+                                                      && c.Args.OfType<Connection>().Any(x => x.Id == personal)).Args;
+        Assert.Equal(3, call[2]);        // LIMIT -> limit, which wins over count's default of 10
+        Assert.Equal(true, call[3]);     // unread_only -> unreadOnly
+    }
+
+    /// <summary>
+    /// The published tool list, exactly as a client receives it: no tool may be refused for
+    /// arguments its own schema declares (OP2-376).
+    /// </summary>
+    [SkippableFact]
+    public async Task No_published_tool_refuses_its_own_declared_arguments()
+    {
+        Skip.IfNot(_factory.Available, _factory.Why);
+
+        var (access, _, _) = await ConsentAsync("home");
+        using var mcp = await McpAsync(access);
+
+        var tools = (await mcp.ToolsAsync()).GetProperty("tools").EnumerateArray().ToList();
+        Assert.True(tools.Count >= 50, $"only {tools.Count} tools were listed");
+
+        foreach (var tool in tools)
+        {
+            var name = tool.GetProperty("name").GetString()!;
+            var schema = tool.GetProperty("inputSchema");
+            var args = schema.GetProperty("properties").EnumerateObject().ToDictionary(
+                p => p.Name,
+                p => JsonDocument.Parse(p.Value.GetProperty("type").ToString() switch
+                {
+                    var t when t.Contains("string") => "\"x\"",
+                    var t when t.Contains("integer") => "1",
+                    var t when t.Contains("boolean") => "true",
+                    var t when t.Contains("object") => "{}",
+                    _ => "\"x\"",
+                }).RootElement.Clone());
+
+            Assert.True(ToolArgumentRepair.Repair(name, schema, args) is null, $"{name} refused its own arguments");
+        }
+    }
+
     [SkippableFact]
     public async Task An_unknown_name_and_an_out_of_limit_name_get_the_same_answer()
     {
