@@ -26,8 +26,12 @@ mailbox. Specifically:
   object in the system. Per-connection scoping, expiry and revocation are all intended to
   work; a way around any of them is a finding.
 - Stored provider credentials. They are envelope-encrypted with a per-row data key wrapped
-  by Vault Transit. Anything that recovers a plaintext credential from the database alone
-  is a finding.
+  by Vault Transit, and bound to the row they belong to (owner and connection id) as GCM
+  associated data. Anything that recovers a plaintext credential from the database alone
+  is a finding, and so is getting a sealed credential to open for a different user or
+  connection by moving it between rows. (Blobs sealed before that binding existed are
+  still accepted until the startup upgrade pass re-seals them; see
+  `CredentialProtectionOptions.AcceptLegacyUnbound`.)
 - Connection isolation — one user reaching another user's connection, or a connection
   acting on a tenant it was not consented to.
 - The OAuth and consent flows, including the reconnect path's identity guard.

@@ -12,6 +12,8 @@ namespace OutPost2.Tests.Security;
 [Trait("Category", "Integration")]
 public class VaultTransitIntegrationTests
 {
+    private static readonly SealContext Ctx = SealContext.ConnectionCredential(Guid.NewGuid(), Guid.NewGuid());
+
     private static VaultTransitClient? TryConnect(out string why)
     {
         var o = new VaultOptions
@@ -45,13 +47,13 @@ public class VaultTransitIntegrationTests
         var protector = new CredentialProtector(vault!);
         const string secret = "0.AXkA-pretend-entra-refresh-token-value";
 
-        var sealedCred = await protector.ProtectAsync(secret);
+        var sealedCred = await protector.ProtectAsync(secret, Ctx);
 
         // Transit's own format, not ours — if this ever changes we want to know here.
         Assert.StartsWith("vault:v", sealedCred.WrappedKey);
         Assert.DoesNotContain(secret, sealedCred.ToJson(), StringComparison.Ordinal);
 
-        Assert.Equal(secret, await protector.UnprotectAsync(sealedCred));
+        Assert.Equal(secret, await protector.UnprotectAsync(sealedCred, Ctx));
     }
 
     [SkippableFact]
@@ -63,13 +65,13 @@ public class VaultTransitIntegrationTests
         var protector = new CredentialProtector(vault!);
         const string secret = "rotate-me";
 
-        var before = await protector.ProtectAsync(secret);
+        var before = await protector.ProtectAsync(secret, Ctx);
         var after = await protector.RewrapAsync(before);
 
         // Even without a key rotation in between, rewrap must preserve the payload and
         // still decrypt — this is the mechanism rotation depends on.
         Assert.Equal(before.Ciphertext, after.Ciphertext);
-        Assert.Equal(secret, await protector.UnprotectAsync(after));
+        Assert.Equal(secret, await protector.UnprotectAsync(after, Ctx));
     }
 
     [SkippableFact]
@@ -79,10 +81,10 @@ public class VaultTransitIntegrationTests
         Skip.If(vault is null, why);
 
         var protector = new CredentialProtector(vault!);
-        var sealedCred = await protector.ProtectAsync("secret");
+        var sealedCred = await protector.ProtectAsync("secret", Ctx);
 
         var mangled = sealedCred with { WrappedKey = sealedCred.WrappedKey[..^4] + "AAAA" };
 
-        await Assert.ThrowsAsync<VaultException>(() => protector.UnprotectAsync(mangled));
+        await Assert.ThrowsAsync<VaultException>(() => protector.UnprotectAsync(mangled, Ctx));
     }
 }

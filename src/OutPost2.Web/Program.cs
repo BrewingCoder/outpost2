@@ -83,6 +83,13 @@ builder.Services.AddSingleton<OutPost2.Infrastructure.Security.IVaultTransitClie
 builder.Services.AddSingleton<OutPost2.Infrastructure.Security.ICredentialProtector,
                               OutPost2.Infrastructure.Security.CredentialProtector>();
 
+// OP2-331: whether blobs sealed before context binding still open. On by default until the
+// upgrade pass below has re-sealed them all; then OutPost2__CredentialProtection__AcceptLegacyUnbound=false.
+builder.Services.Configure<OutPost2.Infrastructure.Security.CredentialProtectionOptions>(
+    builder.Configuration.GetSection(OutPost2.Infrastructure.Security.CredentialProtectionOptions.SectionName));
+builder.Services.AddScoped<OutPost2.Infrastructure.Security.LegacyCredentialUpgrader>();
+builder.Services.AddHostedService<CredentialUpgradeService>();
+
 // OP2-56. Without this the key ring is generated fresh in the container filesystem on
 // every start, so a deploy rejects every auth cookie and every antiforgery token minted
 // before it — observed directly, as a preview session that stopped working across a

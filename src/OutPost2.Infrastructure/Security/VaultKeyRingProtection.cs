@@ -47,7 +47,8 @@ public sealed class VaultXmlEncryptor(ICredentialProtector protector) : IXmlEncr
         // a handful of calls per day, never on a request path. ASP.NET Core has no
         // synchronisation context, so this cannot deadlock the way it would in a UI app.
         var sealedXml = protector
-            .ProtectAsync(plaintextElement.ToString(SaveOptions.DisableFormatting))
+            .ProtectAsync(plaintextElement.ToString(SaveOptions.DisableFormatting),
+                          SealContext.DataProtectionKeyRing)
             .GetAwaiter().GetResult();
 
         return new EncryptedXmlInfo(
@@ -86,8 +87,11 @@ public sealed class VaultXmlDecryptor : IXmlDecryptor
     {
         ArgumentNullException.ThrowIfNull(encryptedElement);
 
+        // Its own purpose (OP2-331): a connection's sealed token planted here fails to open
+        // rather than being parsed as key material. Elements written before OP2-331 are
+        // unbound v1 envelopes and still open; the startup upgrade pass re-seals them.
         var plaintext = _protector
-            .UnprotectAsync(ProtectedCredential.FromJson(encryptedElement.Value))
+            .UnprotectAsync(ProtectedCredential.FromJson(encryptedElement.Value), SealContext.DataProtectionKeyRing)
             .GetAwaiter().GetResult();
 
         // PreserveWhitespace: the element is reparsed into the key ring and compared by

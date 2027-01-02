@@ -42,14 +42,14 @@ public class GitHubContentsTests
     /// <summary>Stores nothing and seals nothing: these tests are about HTTP, not crypto.</summary>
     private sealed class PlainProtector : ICredentialProtector
     {
-        public Task<ProtectedCredential> ProtectAsync(string p, CancellationToken ct = default) =>
+        public Task<ProtectedCredential> ProtectAsync(string p, SealContext context, CancellationToken ct = default) =>
             Task.FromResult(new ProtectedCredential
             {
                 WrappedKey = "test", Nonce = "", Tag = "",
                 Ciphertext = Convert.ToBase64String(Encoding.UTF8.GetBytes(p)),
             });
 
-        public Task<string> UnprotectAsync(ProtectedCredential c, CancellationToken ct = default) =>
+        public Task<string> UnprotectAsync(ProtectedCredential c, SealContext context, CancellationToken ct = default) =>
             Task.FromResult(Encoding.UTF8.GetString(Convert.FromBase64String(c.Ciphertext)));
 
         public Task<ProtectedCredential> RewrapAsync(ProtectedCredential c, CancellationToken ct = default) =>

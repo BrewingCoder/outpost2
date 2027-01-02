@@ -27,14 +27,14 @@ public sealed class ConnectionStoreTests : IAsyncLifetime
     /// <summary>Encrypts with a throwaway in-process key: this suite is about storage, not crypto.</summary>
     private sealed class LocalProtector : ICredentialProtector
     {
-        public Task<ProtectedCredential> ProtectAsync(string p, CancellationToken ct = default) =>
+        public Task<ProtectedCredential> ProtectAsync(string p, SealContext context, CancellationToken ct = default) =>
             Task.FromResult(new ProtectedCredential
             {
                 WrappedKey = "test:v1", Nonce = "", Tag = "",
                 Ciphertext = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(p)),
             });
 
-        public Task<string> UnprotectAsync(ProtectedCredential c, CancellationToken ct = default) =>
+        public Task<string> UnprotectAsync(ProtectedCredential c, SealContext context, CancellationToken ct = default) =>
             Task.FromResult(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(c.Ciphertext)));
 
         public Task<ProtectedCredential> RewrapAsync(ProtectedCredential c, CancellationToken ct = default) =>
