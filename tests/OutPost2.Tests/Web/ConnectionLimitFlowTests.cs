@@ -259,7 +259,14 @@ public sealed class ConnectionLimitFlowTests : IClassFixture<ConnectionLimitFlow
     {
         _factory = factory;
         _cookie = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+        // Each test is a separate caller, as it would be in production. Without an address
+        // every request arrives as the same one, and the class registers more clients in a
+        // few seconds than registration's rate limit allows a single caller (OP2-329).
+        _cookie.DefaultRequestHeaders.Add("CF-Connecting-IP", $"192.0.2.{Interlocked.Increment(ref _callers) % 250 + 1}");
     }
+
+    private static int _callers;
 
     public async Task InitializeAsync()
     {

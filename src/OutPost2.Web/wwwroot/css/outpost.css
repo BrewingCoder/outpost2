@@ -322,6 +322,9 @@ html:not(.has-dialog) .op-dialog { display: block; margin: var(--space-6) auto; 
 .op-approval__field { display: grid; grid-template-columns: 120px 1fr; gap: var(--space-3); font-size: 15px; }
 .op-approval__field dt { color: var(--ink-muted); }
 .op-approval__field dd { margin: 0; overflow-wrap: anywhere; }
+.op-approval__field dd .op-field__help { display: block; }
+.op-approval__host { font-size: 20px; line-height: 28px; }
+.op-approval__unverified { vertical-align: middle; margin-left: 4px; }
 @media (max-width: 600px) { .op-approval__field { grid-template-columns: 1fr; gap: 2px; } }
 
 /* ---------- Tables that must survive a phone ---------- */

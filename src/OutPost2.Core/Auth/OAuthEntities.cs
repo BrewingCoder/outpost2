@@ -14,6 +14,17 @@ public sealed class OAuthClient
 
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
 
+    /// <summary>
+    /// When a person last consented to this client, or it last redeemed a code or refreshed
+    /// (OP2-329). Null until the first of those. Housekeeping deletes a client nothing refers
+    /// to any more once it has gone unused long enough — registration is anonymous, so without
+    /// that the table only grows. A registration never used goes after
+    /// <c>OAuthOptions.UnusedClientLifetime</c>; one that was used is kept for
+    /// <c>OAuthOptions.UsedClientIdleLifetime</c> after its last use, because the app behind it
+    /// has cached its client_id and will present it again when its person reconnects.
+    /// </summary>
+    public DateTimeOffset? LastUsedAt { get; set; }
+
     public IReadOnlyList<string> Redirects() =>
         RedirectUris.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }

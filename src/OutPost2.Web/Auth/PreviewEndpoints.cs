@@ -80,12 +80,8 @@ public static class PreviewEndpoints
 
     private static string Describe(HttpContext ctx)
     {
-        // Cloudflare rewrites the socket address, so the forwarded header is the only
-        // thing that says where this actually came from.
-        var ip = ctx.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
-                 ?? ctx.Request.Headers["X-Forwarded-For"].FirstOrDefault()
-                 ?? ctx.Connection.RemoteIpAddress?.ToString()
-                 ?? "unknown";
+        // Cloudflare rewrites the socket address; ClientAddress says why and what it trusts.
+        var ip = ctx.ClientIp();
 
         var ua = ctx.Request.Headers.UserAgent.FirstOrDefault() ?? "";
         return $"{ip} {ua}".Trim();

@@ -96,6 +96,7 @@ public sealed class OAuthService(
         });
 
         await db.SaveChangesAsync(ct);
+        await TouchClientAsync(clientId);
         return code;
     }
 
@@ -152,6 +153,7 @@ public sealed class OAuthService(
 
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
+        await TouchClientAsync(clientId);
         return grant;
     }
 
@@ -212,7 +214,31 @@ public sealed class OAuthService(
 
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
+        await TouchClientAsync(clientId);
         return grant;
+    }
+
+    /// <summary>
+    /// Records that <paramref name="clientId"/> was just used, which is what keeps housekeeping
+    /// from deleting it as abandoned (OP2-329).
+    /// <para>
+    /// After the commit, outside the transaction, not cancellable, and never thrown: it is
+    /// bookkeeping. By the time it runs a refresh token has been spent, and a failure here
+    /// surfacing as a failed request would leave the client holding only the spent one — whose
+    /// retry, once the rotation grace is past, revokes the grant it was just given.
+    /// </para>
+    /// </summary>
+    private async Task TouchClientAsync(string clientId)
+    {
+        try
+        {
+            await db.OAuthClients.Where(c => c.ClientId == clientId)
+                .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastUsedAt, DateTimeOffset.UtcNow), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Could not record a use of OAuth client {Client}.", clientId);
+        }
     }
 
     /// <summary>

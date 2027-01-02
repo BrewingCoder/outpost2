@@ -101,6 +101,9 @@ namespace OutPost2.Infrastructure.Data.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTimeOffset?>("LastUsedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("RedirectUris")
                         .IsRequired()
                         .HasColumnType("text");

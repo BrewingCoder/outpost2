@@ -69,11 +69,50 @@ public sealed class OAuthOptions
     /// </summary>
     public TimeSpan RotationGrace { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How long a dead grant's tokens are kept before housekeeping deletes them (OP2-329).
+    /// <para>
+    /// A rotated token is what reuse detection recognises: presented again, it revokes its
+    /// family. Delete it while that family still has a usable member and a replay would find
+    /// nothing, be refused as merely unknown, and the stolen copy's successor would live on.
+    /// So tokens are deleted a whole family at a time, and only once no member of it has been
+    /// usable for this long — by then a replay has nothing left to revoke, and refusing it as
+    /// unknown is the same answer. The margin also covers a rotation still in flight while
+    /// the purge runs: the token it just spent was revoked moments ago, which keeps the family.
+    /// </para>
+    /// </summary>
+    public TimeSpan SpentTokenRetention { get; set; } = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// How long a client that was registered and then NEVER used — no consent, no redemption,
+    /// no refresh — is kept, counted from registration (OP2-329). Abandoned and abusive
+    /// registrations both look like this, and nothing anywhere holds a grant through them.
+    /// <para>
+    /// Both client rules also require that no token or authorization code row still refers to
+    /// the client, so a grant that is alive always keeps its client, however long ago it was used.
+    /// </para>
+    /// </summary>
+    public TimeSpan UnusedClientLifetime { get; set; } = TimeSpan.FromDays(30);
+
+    /// <summary>
+    /// How long a client that WAS used is kept after its last use, once nothing refers to it
+    /// any more (OP2-329). Long, because the app behind it — claude.ai, Claude Desktop,
+    /// Claude Code — cached its client_id, and when its person comes back and reconnects it
+    /// sends that id to /oauth/authorize. Deleted, that is an "Unknown client" page in their
+    /// browser, and not every client is known to re-register on seeing one.
+    /// </summary>
+    public TimeSpan UsedClientIdleLifetime { get; set; } = TimeSpan.FromDays(365);
+
     /// <summary>Why these options cannot be used, or null when they can.</summary>
     public string? Problem() =>
         RefreshAbsoluteLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:RefreshAbsoluteLifetime must be positive."
         : RefreshIdleLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:RefreshIdleLifetime must be positive."
         : RotationGrace < TimeSpan.Zero ? "OutPost2:OAuth:RotationGrace cannot be negative."
         : RotationGrace > TimeSpan.FromMinutes(1) ? "OutPost2:OAuth:RotationGrace above a minute stops reuse detection meaning much."
+        : SpentTokenRetention < TimeSpan.Zero ? "OutPost2:OAuth:SpentTokenRetention cannot be negative."
+        : UnusedClientLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:UnusedClientLifetime must be positive."
+        : UsedClientIdleLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:UsedClientIdleLifetime must be positive."
+        : UsedClientIdleLifetime < UnusedClientLifetime
+            ? "OutPost2:OAuth:UsedClientIdleLifetime cannot be shorter than UnusedClientLifetime: a client someone used would go before one nobody did."
         : null;
 }

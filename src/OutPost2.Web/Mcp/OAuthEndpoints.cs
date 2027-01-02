@@ -67,10 +67,10 @@ public static class OAuthEndpoints
         // ── dynamic client registration (RFC 7591) ──────────────────────────
         app.MapPost("/oauth/register", async (RegistrationRequest req, IOAuthService oauth) =>
         {
-            var redirects = (req.RedirectUris ?? []).Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
-            if (redirects.Count == 0)
-                return Results.BadRequest(new { error = "invalid_redirect_uri" });
+            if (RegistrationProblem(req) is { } refused)
+                return Results.Json(refused, statusCode: StatusCodes.Status400BadRequest);
 
+            var redirects = req.RedirectUris!.ToList();
             var client = await oauth.RegisterClientAsync(req.ClientName ?? "MCP client", redirects);
 
             return Results.Json(new
@@ -86,7 +86,8 @@ public static class OAuthEndpoints
         // no one's behalf — anyone may register a client, which is what RFC 7591 is — so
         // there is no session for a forged request to borrow (OP2-328).
         .DisableAntiforgery()
-        .AllowAnonymous();
+        .AllowAnonymous()
+        .RequireRateLimiting(RateLimits.Register);
 
         // ── authorize ───────────────────────────────────────────────────────
         // Requires a signed-in GitHub session. The user approves here, choosing which
@@ -103,6 +104,11 @@ public static class OAuthEndpoints
             // that leaks authorization codes to an attacker-controlled host.
             if (!client.Redirects().Contains(redirect_uri, StringComparer.Ordinal))
                 return Results.BadRequest("redirect_uri does not match this client's registration.");
+
+            // Registered before the scheme rules existed, perhaps. Never redirected to: an
+            // error here goes to the browser, not to the URI in question (RFC 6749 §4.1.2.1).
+            if (RedirectUriPolicy.Problem(redirect_uri) is { } why)
+                return Results.BadRequest($"redirect_uri is not allowed: it {why}.");
 
             if (string.IsNullOrEmpty(code_challenge) || code_challenge_method != "S256")
                 return Results.BadRequest("PKCE with S256 is required.");
@@ -137,7 +143,8 @@ public static class OAuthEndpoints
             [FromForm] string? access) =>
         {
             var client = await oauth.FindClientAsync(client_id);
-            if (client is null || !client.Redirects().Contains(redirect_uri, StringComparer.Ordinal))
+            if (client is null || !client.Redirects().Contains(redirect_uri, StringComparer.Ordinal)
+                || !RedirectUriPolicy.IsAllowed(redirect_uri))
                 return Results.BadRequest("Invalid client or redirect.");
 
             // Read as every value posted under the name, not bound as one string: binding
@@ -211,7 +218,8 @@ public static class OAuthEndpoints
         // or a refresh token, never with the cookie — so a cross-site post here has nothing
         // of the victim's to spend. An MCP client has no page to take a token from (OP2-328).
         .DisableAntiforgery()
-        .AllowAnonymous();
+        .AllowAnonymous()
+        .RequireRateLimiting(RateLimits.Token);
 
         // ── revoke, from the web app ────────────────────────────────────────
         app.MapPost("/oauth/revoke-token", async (HttpContext ctx, IOAuthService oauth, string hash) =>
@@ -275,6 +283,45 @@ public static class OAuthEndpoints
     public sealed record RegistrationRequest(
         [property: JsonPropertyName("client_name")] string? ClientName,
         [property: JsonPropertyName("redirect_uris")] string[]? RedirectUris);
+
+    /// <summary>More redirect URIs than any real client registers. Each one is a place a code can be sent.</summary>
+    public const int MaxRedirectUris = 10;
+
+    /// <summary>The length of <c>oauth_clients.ClientName</c>; a longer one was a 500 from the insert.</summary>
+    public const int MaxClientNameLength = 200;
+
+    /// <summary>
+    /// Why a registration is refused, as an RFC 7591 §3.2.2 error body, or null when it is
+    /// acceptable (OP2-329). Every URI must pass <see cref="RedirectUriPolicy"/>: one bad
+    /// entry refuses the lot rather than being dropped quietly, so the client learns which
+    /// of its URIs will never work.
+    /// </summary>
+    public static object? RegistrationProblem(RegistrationRequest req)
+    {
+        var uris = req.RedirectUris ?? [];
+
+        if (uris.Length == 0)
+            return RegistrationError("invalid_redirect_uri", "At least one redirect_uri is required.");
+
+        if (uris.Length > MaxRedirectUris)
+            return RegistrationError("invalid_redirect_uri", $"At most {MaxRedirectUris} redirect_uris may be registered.");
+
+        foreach (var uri in uris)
+            if (RedirectUriPolicy.Problem(uri) is { } why)
+                return RegistrationError("invalid_redirect_uri", $"The redirect_uri \"{Shorten(uri)}\" {why}.");
+
+        if (req.ClientName is { Length: > MaxClientNameLength })
+            return RegistrationError("invalid_client_metadata", $"client_name is longer than {MaxClientNameLength} characters.");
+
+        return null;
+    }
+
+    private static object RegistrationError(string error, string description) =>
+        new Dictionary<string, string> { ["error"] = error, ["error_description"] = description };
+
+    // Echoed back to whoever sent it, so only length needs limiting.
+    private static string Shorten(string? s) =>
+        s is null ? "" : s.Length <= 80 ? s : s[..80] + "…";
 
     /// <summary>
     /// Whether an RFC 8707 <c>resource</c> value names this deployment. Accepts the site

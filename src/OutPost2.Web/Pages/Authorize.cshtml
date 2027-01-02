@@ -8,7 +8,7 @@
 
 <div class="op-pagehead">
     <div>
-        <h1 class="op-h1">Allow <b class="op-mono">@Model.ClientName</b>?</h1>
+        <h1 class="op-h1">Allow <b class="op-mono">@Model.ClientName</b>? <span class="op-tag op-tag--pending op-approval__unverified">Unverified name</span></h1>
         <p class="op-lede">
             This grants standing access to the connections you choose, acting as you, until
             you revoke it.
@@ -23,12 +23,29 @@
     cannot fake and the one most likely to look wrong.
 *@
 <div class="op-panel">
+    @*
+        The name is whatever the app registered itself as, and registration is open to
+        anyone (OP2-329): a page can call itself "Claude". So the name is marked as the app's
+        own claim, and the host — which it cannot fake, because the code goes there — is the
+        largest thing in the panel.
+    *@
     <dl class="op-approval__field">
-        <dt>Application</dt>
-        <dd><b>@Model.ClientName</b></dd>
-
         <dt>Sends the result to</dt>
-        <dd><b class="op-mono">@Model.RedirectHost</b><span class="op-field__help op-mono">@Model.RedirectUri</span></dd>
+        <dd>
+            <b class="op-mono op-approval__host">@Model.RedirectHost</b>
+            @if (Model.RedirectKind.Length > 0)
+            {
+                <span class="op-field__help">@Model.RedirectKind</span>
+            }
+            <span class="op-field__help op-mono">@Model.RedirectUri</span>
+        </dd>
+
+        <dt>Calls itself</dt>
+        <dd>
+            <b>@Model.ClientName</b>
+            <span class="op-tag op-tag--pending">Unverified</span>
+            <span class="op-field__help">Any app can choose this name. Outpost has not checked it.</span>
+        </dd>
 
         <dt>Requested</dt>
         <dd>@Model.RequestedAt.ToLocalTime().ToString("d MMM yyyy, HH:mm")</dd>
@@ -41,8 +58,9 @@
 <div class="op-note op-note--warn">
     @Icons.Warn()
     <span>
-        Only allow this if you just connected Outpost from Claude yourself. If this page
-        appeared on its own, close it.
+        Only allow this if you just connected Outpost from Claude yourself, and the address
+        above is where you expect — <span class="op-mono">claude.ai</span> for Claude on the web,
+        this computer for Claude Desktop or Claude Code. If this page appeared on its own, close it.
     </span>
 </div>
 

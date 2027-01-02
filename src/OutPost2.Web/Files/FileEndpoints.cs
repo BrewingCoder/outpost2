@@ -32,7 +32,7 @@ public static class FileEndpoints
                 HttpContext ctx, IUploadTicketService tickets, IStagingService staging,
                 ILogger<Program> log, string token) =>
             {
-                var from = ctx.Connection.RemoteIpAddress?.ToString();
+                var from = ctx.ClientIp();
 
                 var ticket = await tickets.RedeemAsync(token, from, ctx.RequestAborted);
 
@@ -155,7 +155,8 @@ public static class FileEndpoints
             // protect: the request carries its own single-use credential. Said explicitly
             // rather than relying on that inference.
             .DisableAntiforgery()
-            .AllowAnonymous();
+            .AllowAnonymous()
+            .RequireRateLimiting(RateLimits.Upload);
 
         // Redeeming a download ticket (OP2-265): the inbound mirror of the PUT above, and
         // outside the authorised group for the same reason — the ticket is the credential.
@@ -167,7 +168,7 @@ public static class FileEndpoints
                 ILogger<Program> log, string token) =>
             {
                 var ticket = await tickets.RedeemAsync(
-                    token, ctx.Connection.RemoteIpAddress?.ToString(), ctx.RequestAborted);
+                    token, ctx.ClientIp(), ctx.RequestAborted);
 
                 // One answer for unknown, spent and expired, as for uploads.
                 if (ticket is null)
@@ -275,7 +276,7 @@ public static class FileEndpoints
             {
                 return Results.Redirect($"/files?error={Uri.EscapeDataString(ex.Message)}");
             }
-        });
+        }).RequireRateLimiting(RateLimits.Upload);
 
         files.MapPost("/{id:guid}/delete", async (HttpContext ctx, IStagingService staging, Guid id) =>
         {
