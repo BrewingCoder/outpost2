@@ -491,9 +491,16 @@ app.UseAuthorization();
 #pragma warning restore ASP0001
 
 // Required by [FromForm] in minimal APIs, and wanted anyway: these forms change
-// connections and post credentials. SameSite=Lax already blocks cross-site POSTs, but
-// an app custodying other people's mailboxes should not rely on one mechanism.
+// connections and post credentials. SameSite=Lax blocks cross-SITE posts, but an app
+// custodying other people's mailboxes should not rely on one mechanism.
 app.UseAntiforgery();
+
+// UseAntiforgery() only validates endpoints that bind [FromForm], and even then only
+// records the verdict — it rejects nothing. This enforces it on EVERY state-changing
+// minimal-API endpoint unless the route says .DisableAntiforgery() (OP2-328). Same-site
+// is not same-origin: SameSite=Lax lets any sibling app on the parent domain post here
+// with the cookie attached.
+app.UseAntiforgeryEnforcement();
 app.MapRazorPages();
 app.MapConnectionEndpoints();
 app.MapFileEndpoints();
@@ -509,7 +516,9 @@ app.MapWhen(c => c.Request.Path.StartsWithSegments("/mcp"),
     {
         branch.UseMiddleware<McpBearerMiddleware>(publicBaseUrl);
         branch.UseRouting();
-        branch.UseEndpoints(e => e.MapMcp("/mcp"));
+        // Bearer-only, so there is no ambient credential for a forged request to ride
+        // on, and an MCP client could not obtain a token from a page it never loads.
+        branch.UseEndpoints(e => e.MapMcp("/mcp").DisableAntiforgery());
     });
 
 // returnUrl is where the visitor was headed when sign-in interrupted them — the OAuth
