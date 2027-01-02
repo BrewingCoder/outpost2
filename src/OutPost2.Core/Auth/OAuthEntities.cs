@@ -16,9 +16,12 @@ public sealed class OAuthClient
 
     /// <summary>
     /// When a person last consented to this client, or it last redeemed a code or refreshed
-    /// (OP2-329). Null until the first of those. A registration nobody has used for
-    /// <c>OAuthOptions.ClientIdleLifetime</c>, and that nothing refers to any more, is deleted
-    /// by housekeeping — registration is anonymous, so without that the table only grows.
+    /// (OP2-329). Null until the first of those. Housekeeping deletes a client nothing refers
+    /// to any more once it has gone unused long enough — registration is anonymous, so without
+    /// that the table only grows. A registration never used goes after
+    /// <c>OAuthOptions.UnusedClientLifetime</c>; one that was used is kept for
+    /// <c>OAuthOptions.UsedClientIdleLifetime</c> after its last use, because the app behind it
+    /// has cached its client_id and will present it again when its person reconnects.
     /// </summary>
     public DateTimeOffset? LastUsedAt { get; set; }
 

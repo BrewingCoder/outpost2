@@ -30,10 +30,13 @@ public interface IOAuthHousekeeping
 ///   a thief would replay.</item>
 ///   <item><b>Authorization codes</b> go an hour after expiry, as before — except a spent code
 ///   whose family is still kept, which stays with it: replaying a code revokes its family too.</item>
-///   <item><b>Clients</b> go when nothing refers to them — no token row, no code row — and they
-///   have been unused for <see cref="OAuthOptions.ClientIdleLifetime"/>. There are no foreign
-///   keys between these tables, so it is this rule, not a constraint, that prevents orphans;
-///   codes and tokens are purged first so a client freed by this pass goes in the same pass.</item>
+///   <item><b>Clients</b> go when nothing refers to them — no token row, no code row — and either
+///   they were never used and were registered more than <see cref="OAuthOptions.UnusedClientLifetime"/>
+///   ago, or they were used but not for <see cref="OAuthOptions.UsedClientIdleLifetime"/>. The
+///   second is long on purpose: an app that used a client has cached its id and will bring it
+///   back. There are no foreign keys between these tables, so it is this rule, not a
+///   constraint, that prevents orphans; codes and tokens are purged first so a client freed by
+///   this pass goes in the same pass.</item>
 /// </list>
 /// </summary>
 public sealed class OAuthHousekeeping(OutPostDbContext db, IOptions<OAuthOptions>? options = null) : IOAuthHousekeeping
@@ -68,9 +71,10 @@ public sealed class OAuthHousekeeping(OutPostDbContext db, IOptions<OAuthOptions
             .Where(t => !kept.Contains(t.FamilyId))
             .ExecuteDeleteAsync(ct);
 
-        var idleBefore = now - _o.ClientIdleLifetime;
+        var unusedBefore = now - _o.UnusedClientLifetime;
+        var usedBefore = now - _o.UsedClientIdleLifetime;
         var clients = await db.OAuthClients
-            .Where(c => (c.LastUsedAt ?? c.CreatedAt) < idleBefore
+            .Where(c => (c.LastUsedAt == null ? c.CreatedAt < unusedBefore : c.LastUsedAt < usedBefore)
                         && !db.OAuthTokens.Any(t => t.ClientId == c.ClientId)
                         && !db.OAuthAuthCodes.Any(a => a.ClientId == c.ClientId))
             .ExecuteDeleteAsync(ct);

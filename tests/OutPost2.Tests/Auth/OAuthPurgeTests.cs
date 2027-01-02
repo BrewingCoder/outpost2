@@ -214,42 +214,43 @@ public sealed class OAuthPurgeTests : IAsyncLifetime
     // ── clients ──────────────────────────────────────────────────────────────
 
     [SkippableFact]
-    public async Task An_idle_client_nothing_refers_to_goes_and_every_other_kind_stays()
+    public async Task Unused_clients_go_after_a_month_and_used_ones_only_after_a_year_idle()
     {
         Skip.IfNot(_ready, _why);
 
         var now = DateTimeOffset.UtcNow;
 
-        // Registered 40 days ago and never used.
+        // Registered 31 days ago and never used: abandoned, or never meant to be used.
         var abandoned = (await _oauth.RegisterClientAsync("Abandoned", [Redirect])).ClientId;
-        // Registered yesterday and not used yet.
+        // Registered 29 days ago and not used yet.
         var newcomer = (await _oauth.RegisterClientAsync("Newcomer", [Redirect])).ClientId;
-        // Registered 40 days ago, still holding a live grant.
+        // Used 400 days ago, but still holding a live grant.
         var (busy, _, _, _) = await GrantAsync();
-        // Registered 40 days ago, used five days ago, its grant since revoked and purged.
+        // Used 60 days ago, its grant since revoked and purged. The app behind it still has
+        // its client_id cached, and will send it to /oauth/authorize when its person reconnects.
         var (lapsed, _, _, lapsedGrant) = await GrantAsync();
         await _oauth.RevokeAsync(_alice, Hash(lapsedGrant.AccessToken));
-        await AgeTokenAsync(lapsedGrant.RefreshToken, TimeSpan.FromDays(5));
-        // Registered 40 days ago, last grant died 35 days ago: freed in this same pass.
+        await AgeTokenAsync(lapsedGrant.RefreshToken, TimeSpan.FromDays(60));
+        // Used 366 days ago, its last grant long dead: freed in this same pass.
         var (gone, _, _, goneGrant) = await GrantAsync();
         await _oauth.RevokeAsync(_alice, Hash(goneGrant.AccessToken));
-        await AgeTokenAsync(goneGrant.RefreshToken, TimeSpan.FromDays(35));
+        await AgeTokenAsync(goneGrant.RefreshToken, TimeSpan.FromDays(366));
 
         await using (var ctx = Context())
         {
-            await ctx.OAuthClients.Where(c => c.ClientId != newcomer)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.CreatedAt, now.AddDays(-40)));
-            await ctx.OAuthClients.Where(c => c.ClientId == newcomer)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.CreatedAt, now.AddDays(-1)));
-            await ctx.OAuthClients.Where(c => c.ClientId == lapsed)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastUsedAt, now.AddDays(-5)));
-            await ctx.OAuthClients.Where(c => c.ClientId == gone)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastUsedAt, now.AddDays(-35)));
-            await ctx.OAuthClients.Where(c => c.ClientId == busy)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastUsedAt, now.AddDays(-40)));
+            async Task Set(string id, int createdDaysAgo, int? usedDaysAgo) =>
+                await ctx.OAuthClients.Where(c => c.ClientId == id).ExecuteUpdateAsync(s => s
+                    .SetProperty(c => c.CreatedAt, now.AddDays(-createdDaysAgo))
+                    .SetProperty(c => c.LastUsedAt, usedDaysAgo is { } d ? now.AddDays(-d) : null));
+
+            await Set(abandoned, 31, null);
+            await Set(newcomer, 29, null);
+            await Set(busy, 500, 400);
+            await Set(lapsed, 500, 60);
+            await Set(gone, 500, 366);
 
             // The codes behind those grants are as old as the grants.
-            await ctx.OAuthAuthCodes.ExecuteUpdateAsync(s => s.SetProperty(c => c.ExpiresAt, now.AddDays(-40)));
+            await ctx.OAuthAuthCodes.ExecuteUpdateAsync(s => s.SetProperty(c => c.ExpiresAt, now.AddDays(-400)));
         }
 
         var removed = await _purge.PurgeAsync(now);
@@ -258,6 +259,9 @@ public sealed class OAuthPurgeTests : IAsyncLifetime
         Assert.False(await ClientExistsAsync(abandoned));
         Assert.False(await ClientExistsAsync(gone));
         Assert.True(await ClientExistsAsync(newcomer));
+
+        // Its tokens went; the client it was used through stays, so a reconnect still works.
+        Assert.False(await TokenExistsAsync(lapsedGrant.RefreshToken));
         Assert.True(await ClientExistsAsync(lapsed));
 
         // However long since its client was "used", a grant that is alive keeps it.
@@ -267,6 +271,15 @@ public sealed class OAuthPurgeTests : IAsyncLifetime
         await using var check = Context();
         Assert.False(await check.OAuthTokens.AnyAsync(t => t.ClientId == abandoned || t.ClientId == gone));
         Assert.False(await check.OAuthAuthCodes.AnyAsync(c => c.ClientId == abandoned || c.ClientId == gone));
+    }
+
+    [Fact]
+    public void A_used_client_cannot_be_set_to_go_sooner_than_an_unused_one()
+    {
+        Assert.Null(new OAuthOptions().Problem());
+        Assert.NotNull(new OAuthOptions { UnusedClientLifetime = TimeSpan.FromDays(30), UsedClientIdleLifetime = TimeSpan.FromDays(7) }.Problem());
+        Assert.NotNull(new OAuthOptions { UnusedClientLifetime = TimeSpan.Zero }.Problem());
+        Assert.NotNull(new OAuthOptions { UsedClientIdleLifetime = TimeSpan.Zero }.Problem());
     }
 
     [SkippableFact]

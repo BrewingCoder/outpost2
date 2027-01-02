@@ -84,13 +84,24 @@ public sealed class OAuthOptions
     public TimeSpan SpentTokenRetention { get; set; } = TimeSpan.FromDays(1);
 
     /// <summary>
-    /// How long a registered client may go unused — no consent, no redemption, no refresh —
-    /// before housekeeping deletes it, provided no token or authorization code still refers
-    /// to it (OP2-329). Measured from the last use, or from registration if it was never used.
-    /// A client with any token row left is never deleted, however idle, so a grant that is
-    /// still alive always keeps its client.
+    /// How long a client that was registered and then NEVER used — no consent, no redemption,
+    /// no refresh — is kept, counted from registration (OP2-329). Abandoned and abusive
+    /// registrations both look like this, and nothing anywhere holds a grant through them.
+    /// <para>
+    /// Both client rules also require that no token or authorization code row still refers to
+    /// the client, so a grant that is alive always keeps its client, however long ago it was used.
+    /// </para>
     /// </summary>
-    public TimeSpan ClientIdleLifetime { get; set; } = TimeSpan.FromDays(30);
+    public TimeSpan UnusedClientLifetime { get; set; } = TimeSpan.FromDays(30);
+
+    /// <summary>
+    /// How long a client that WAS used is kept after its last use, once nothing refers to it
+    /// any more (OP2-329). Long, because the app behind it — claude.ai, Claude Desktop,
+    /// Claude Code — cached its client_id, and when its person comes back and reconnects it
+    /// sends that id to /oauth/authorize. Deleted, that is an "Unknown client" page in their
+    /// browser, and not every client is known to re-register on seeing one.
+    /// </summary>
+    public TimeSpan UsedClientIdleLifetime { get; set; } = TimeSpan.FromDays(365);
 
     /// <summary>Why these options cannot be used, or null when they can.</summary>
     public string? Problem() =>
@@ -99,6 +110,9 @@ public sealed class OAuthOptions
         : RotationGrace < TimeSpan.Zero ? "OutPost2:OAuth:RotationGrace cannot be negative."
         : RotationGrace > TimeSpan.FromMinutes(1) ? "OutPost2:OAuth:RotationGrace above a minute stops reuse detection meaning much."
         : SpentTokenRetention < TimeSpan.Zero ? "OutPost2:OAuth:SpentTokenRetention cannot be negative."
-        : ClientIdleLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:ClientIdleLifetime must be positive."
+        : UnusedClientLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:UnusedClientLifetime must be positive."
+        : UsedClientIdleLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:UsedClientIdleLifetime must be positive."
+        : UsedClientIdleLifetime < UnusedClientLifetime
+            ? "OutPost2:OAuth:UsedClientIdleLifetime cannot be shorter than UnusedClientLifetime: a client someone used would go before one nobody did."
         : null;
 }
