@@ -81,7 +81,12 @@ public static class OAuthEndpoints
                 token_endpoint_auth_method = "none",
                 grant_types = GrantTypes,
             }, statusCode: 201);
-        }).AllowAnonymous();
+        })
+        // Called by an MCP client with fetch(), anonymously, with a JSON body. It acts on
+        // no one's behalf — anyone may register a client, which is what RFC 7591 is — so
+        // there is no session for a forged request to borrow (OP2-328).
+        .DisableAntiforgery()
+        .AllowAnonymous();
 
         // ── authorize ───────────────────────────────────────────────────────
         // Requires a signed-in GitHub session. The user approves here, choosing which
@@ -201,7 +206,12 @@ public static class OAuthEndpoints
                 token_type = "Bearer",
                 expires_in = grant.ExpiresInSeconds,
             });
-        }).AllowAnonymous();
+        })
+        // The client's back channel: it authenticates with the code plus its PKCE verifier,
+        // or a refresh token, never with the cookie — so a cross-site post here has nothing
+        // of the victim's to spend. An MCP client has no page to take a token from (OP2-328).
+        .DisableAntiforgery()
+        .AllowAnonymous();
 
         // ── revoke, from the web app ────────────────────────────────────────
         app.MapPost("/oauth/revoke-token", async (HttpContext ctx, IOAuthService oauth, string hash) =>

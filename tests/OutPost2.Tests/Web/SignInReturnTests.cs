@@ -204,6 +204,10 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
     private static readonly Regex GitHubButton =
         new("class=\"op-btn op-btn--gh\" href=\"([^\"]+)\"", RegexOptions.Compiled);
 
+    private static readonly Regex SignOutForm = new(
+        "<form method=\"post\" action=\"/signout\">\\s*<input name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"",
+        RegexOptions.Compiled);
+
     private static readonly Regex RetryButton =
         new("href=\"(/signin/github[^\"]*)\"", RegexOptions.Compiled);
 
@@ -396,11 +400,21 @@ public sealed class SignInReturnTests : IClassFixture<SignInReturnTests.Factory>
             using var back = await browser.GetAsync($"/signin-github?code=allowed&state={Uri.EscapeDataString(state)}");
             Assert.Equal("/connections", Local(back));
         }
+        string token;
         using (var page = await browser.GetAsync("/"))
+        {
             Assert.Equal(HttpStatusCode.OK, page.StatusCode);
 
+            // The sign-out button's own form, token included, as the browser posts it.
+            // A bare POST is refused now (OP2-328): sign-out is a state change too.
+            var signOutForm = SignOutForm.Match(await page.Content.ReadAsStringAsync());
+            Assert.True(signOutForm.Success, "the home page has no sign-out form carrying a token");
+            token = WebUtility.HtmlDecode(signOutForm.Groups[1].Value);
+        }
+
         // Sign out lands on the anonymous sign-in page and clears the cookie.
-        using var signOut = await browser.PostAsync("/signout", content: null);
+        using var signOut = await browser.PostAsync("/signout", new FormUrlEncodedContent(
+            [new KeyValuePair<string, string>("__RequestVerificationToken", token)]));
         Assert.Equal("/signin?signedOut=1", Local(signOut));
         Assert.True(ClearsSession(signOut), "sign-out did not clear the session cookie");
 
