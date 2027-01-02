@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
+using OutPost2.Core.Auth;
 using OutPost2.Core.Connections;
 using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Connections;
@@ -25,6 +26,13 @@ public class AuthorizeModel(IOAuthService oauth, IConnectionStore store) : PageM
     /// </summary>
     public string RedirectHost { get; private set; } = "";
 
+    /// <summary>
+    /// What kind of place <see cref="RedirectHost"/> is, in words: a website, an app on this
+    /// computer (loopback), or an app that registered its own scheme. "localhost" on its own
+    /// reads like nothing at all, and it is the answer for every desktop client.
+    /// </summary>
+    public string RedirectKind { get; private set; } = "";
+
     public DateTimeOffset RequestedAt { get; } = DateTimeOffset.UtcNow;
 
     public string SignedInAs { get; private set; } = "";
@@ -45,19 +53,38 @@ public class AuthorizeModel(IOAuthService oauth, IConnectionStore store) : PageM
         var client = await oauth.FindClientAsync(client_id);
         if (client is null) return BadRequest("Unknown client.");
 
+        // The same checks /oauth/authorize makes. This page can be linked to directly, and
+        // without them it would show whatever host a link put in front of someone, on the
+        // page where they decide to trust it. Approving would still fail; showing is the harm.
+        if (!client.Redirects().Contains(redirect_uri, StringComparer.Ordinal)
+            || !RedirectUriPolicy.IsAllowed(redirect_uri))
+            return BadRequest("redirect_uri does not match this client's registration.");
+
         ClientName = client.ClientName;
         ClientId = client_id;
         RedirectUri = redirect_uri;
         CodeChallenge = code_challenge;
         State = state;
 
-        RedirectHost = Uri.TryCreate(redirect_uri, UriKind.Absolute, out var u)
-            ? u.Host
-            : redirect_uri;
+        (RedirectHost, RedirectKind) = Describe(redirect_uri);
 
         SignedInAs = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "you";
 
         Connections = await store.ListAsync(User.UserId());
         return Page();
+    }
+
+    /// <summary>The host to show for a redirect, and what kind of destination it is.</summary>
+    public static (string Host, string Kind) Describe(string redirectUri)
+    {
+        if (!Uri.TryCreate(redirectUri, UriKind.Absolute, out var u)) return (redirectUri, "");
+
+        if (RedirectUriPolicy.IsLoopback(redirectUri))
+            return (u.IsDefaultPort ? u.Host : $"{u.Host}:{u.Port}", "An app on this computer");
+
+        if (u.Scheme == Uri.UriSchemeHttps) return (u.Host, "A website");
+
+        // A private-use scheme, com.example.app: — the scheme is the only name it has.
+        return (u.Scheme + ":", "An app that registered this address for itself");
     }
 }

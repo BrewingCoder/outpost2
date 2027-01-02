@@ -31,7 +31,7 @@ public sealed class FormBindingTests : IClassFixture<FormBindingTests.Factory>, 
     private const string Admin =
         "Host=localhost;Port=5435;Database=postgres;Username=outpost2;Password=outpost2-dev";
 
-    public sealed class Factory : WebApplicationFactory<Program>
+    public class Factory : WebApplicationFactory<Program>
     {
         public string DbName { get; } = "op2_web_" + Guid.NewGuid().ToString("n")[..12];
         public bool Available { get; private set; }
@@ -117,7 +117,11 @@ public sealed class FormBindingTests : IClassFixture<FormBindingTests.Factory>, 
             });
 
             builder.ConfigureLogging(l => l.SetMinimumLevel(LogLevel.Warning));
+            AlsoConfigure(builder);
         }
+
+        /// <summary>Settings a derived host adds on top of these — tighter rate limits, say (OP2-329).</summary>
+        protected virtual void AlsoConfigure(IWebHostBuilder builder) { }
 
         protected override void Dispose(bool disposing)
         {

@@ -69,11 +69,36 @@ public sealed class OAuthOptions
     /// </summary>
     public TimeSpan RotationGrace { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How long a dead grant's tokens are kept before housekeeping deletes them (OP2-329).
+    /// <para>
+    /// A rotated token is what reuse detection recognises: presented again, it revokes its
+    /// family. Delete it while that family still has a usable member and a replay would find
+    /// nothing, be refused as merely unknown, and the stolen copy's successor would live on.
+    /// So tokens are deleted a whole family at a time, and only once no member of it has been
+    /// usable for this long — by then a replay has nothing left to revoke, and refusing it as
+    /// unknown is the same answer. The margin also covers a rotation still in flight while
+    /// the purge runs: the token it just spent was revoked moments ago, which keeps the family.
+    /// </para>
+    /// </summary>
+    public TimeSpan SpentTokenRetention { get; set; } = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// How long a registered client may go unused — no consent, no redemption, no refresh —
+    /// before housekeeping deletes it, provided no token or authorization code still refers
+    /// to it (OP2-329). Measured from the last use, or from registration if it was never used.
+    /// A client with any token row left is never deleted, however idle, so a grant that is
+    /// still alive always keeps its client.
+    /// </summary>
+    public TimeSpan ClientIdleLifetime { get; set; } = TimeSpan.FromDays(30);
+
     /// <summary>Why these options cannot be used, or null when they can.</summary>
     public string? Problem() =>
         RefreshAbsoluteLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:RefreshAbsoluteLifetime must be positive."
         : RefreshIdleLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:RefreshIdleLifetime must be positive."
         : RotationGrace < TimeSpan.Zero ? "OutPost2:OAuth:RotationGrace cannot be negative."
         : RotationGrace > TimeSpan.FromMinutes(1) ? "OutPost2:OAuth:RotationGrace above a minute stops reuse detection meaning much."
+        : SpentTokenRetention < TimeSpan.Zero ? "OutPost2:OAuth:SpentTokenRetention cannot be negative."
+        : ClientIdleLifetime <= TimeSpan.Zero ? "OutPost2:OAuth:ClientIdleLifetime must be positive."
         : null;
 }

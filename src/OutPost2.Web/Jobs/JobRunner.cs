@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using OutPost2.Core.Jobs;
 using OutPost2.Core.Notifications;
+using OutPost2.Infrastructure.Auth;
 using OutPost2.Infrastructure.Connections;
 using OutPost2.Infrastructure.Data;
 using OutPost2.Infrastructure.Files;
@@ -365,7 +366,11 @@ public sealed class JobRunner(IServiceScopeFactory scopes, ILogger<JobRunner> lo
         c.Provider == ProviderKind.Google ? "Trash" : "Deleted Items";
 }
 
-/// <summary>Housekeeping: expired staging files, spent auth codes and pending connections.</summary>
+/// <summary>
+/// Housekeeping: expired staging files, pending connections, upload and download tickets,
+/// preview links, and the OAuth tables (OP2-329) — spent codes, dead token families and
+/// clients nobody uses. Upload tickets and preview links had purges that nothing called.
+/// </summary>
 public sealed class HousekeepingService(IServiceScopeFactory scopes, ILogger<HousekeepingService> log)
     : BackgroundService
 {
@@ -379,25 +384,10 @@ public sealed class HousekeepingService(IServiceScopeFactory scopes, ILogger<Hou
             try
             {
                 await using var scope = scopes.CreateAsyncScope();
+                var removed = await PassAsync(scope.ServiceProvider, DateTimeOffset.UtcNow, stoppingToken);
 
-                var purged = await scope.ServiceProvider
-                    .GetRequiredService<IStagingService>().PurgeExpiredAsync(stoppingToken);
-
-                var pendings = await scope.ServiceProvider
-                    .GetRequiredService<IPendingConnectionStore>().PurgeExpiredAsync(stoppingToken);
-
-                var downloads = await scope.ServiceProvider
-                    .GetRequiredService<IDownloadTicketService>().PurgeExpiredAsync(stoppingToken);
-
-                var db = scope.ServiceProvider.GetRequiredService<OutPostDbContext>();
-                var codes = await db.OAuthAuthCodes
-                    .Where(c => c.ExpiresAt < DateTimeOffset.UtcNow.AddHours(-1))
-                    .ExecuteDeleteAsync(stoppingToken);
-
-                if (purged + pendings + codes + downloads > 0)
-                    log.LogInformation(
-                        "Housekeeping removed {Files} staged file(s), {Pendings} pending connection(s), {Codes} auth code(s), {Downloads} download ticket(s).",
-                        purged, pendings, codes, downloads);
+                if (removed.Total > 0)
+                    log.LogInformation("Housekeeping removed {Removed}.", removed);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) { log.LogError(ex, "Housekeeping pass failed."); }
@@ -405,4 +395,31 @@ public sealed class HousekeepingService(IServiceScopeFactory scopes, ILogger<Hou
             await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
         }
     }
+
+    /// <summary>One pass, over the services of <paramref name="services"/>' scope. Public so a test can run exactly what the loop runs.</summary>
+    public static async Task<HousekeepingResult> PassAsync(
+        IServiceProvider services, DateTimeOffset now, CancellationToken ct = default)
+    {
+        var files = await services.GetRequiredService<IStagingService>().PurgeExpiredAsync(ct);
+        var pendings = await services.GetRequiredService<IPendingConnectionStore>().PurgeExpiredAsync(ct);
+        var downloads = await services.GetRequiredService<IDownloadTicketService>().PurgeExpiredAsync(ct);
+        var uploads = await services.GetRequiredService<IUploadTicketService>().PurgeExpiredAsync(ct);
+        var previews = await services.GetRequiredService<IPreviewLinkService>().PurgeExpiredAsync(ct);
+        var oauth = await services.GetRequiredService<IOAuthHousekeeping>().PurgeAsync(now, ct);
+
+        return new HousekeepingResult(files, pendings, downloads, uploads, previews, oauth);
+    }
+}
+
+/// <summary>What one housekeeping pass removed, by table.</summary>
+public sealed record HousekeepingResult(
+    int StagedFiles, int PendingConnections, int DownloadTickets, int UploadTickets, int PreviewLinks, OAuthPurge OAuth)
+{
+    public int Total =>
+        StagedFiles + PendingConnections + DownloadTickets + UploadTickets + PreviewLinks + OAuth.Total;
+
+    public override string ToString() =>
+        $"{StagedFiles} staged file(s), {PendingConnections} pending connection(s), "
+        + $"{DownloadTickets} download ticket(s), {UploadTickets} upload ticket(s), {PreviewLinks} preview link(s), "
+        + $"{OAuth.Codes} auth code(s), {OAuth.Tokens} OAuth token(s), {OAuth.Clients} OAuth client(s)";
 }

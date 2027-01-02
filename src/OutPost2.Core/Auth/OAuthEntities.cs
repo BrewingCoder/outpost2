@@ -14,6 +14,14 @@ public sealed class OAuthClient
 
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
 
+    /// <summary>
+    /// When a person last consented to this client, or it last redeemed a code or refreshed
+    /// (OP2-329). Null until the first of those. A registration nobody has used for
+    /// <c>OAuthOptions.ClientIdleLifetime</c>, and that nothing refers to any more, is deleted
+    /// by housekeeping — registration is anonymous, so without that the table only grows.
+    /// </summary>
+    public DateTimeOffset? LastUsedAt { get; set; }
+
     public IReadOnlyList<string> Redirects() =>
         RedirectUris.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }

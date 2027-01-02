@@ -51,6 +51,11 @@ builder.Services.AddDbContext<OutPostDbContext>(o =>
     o.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 builder.Services.AddScoped<IUserStore, UserStore>();
 builder.Services.AddScoped<OutPost2.Infrastructure.Auth.IOAuthService, OutPost2.Infrastructure.Auth.OAuthService>();
+builder.Services.AddScoped<OutPost2.Infrastructure.Auth.IOAuthHousekeeping, OutPost2.Infrastructure.Auth.OAuthHousekeeping>();
+
+// Limits on the endpoints anyone can reach: registration, token, uploads (OP2-329). The
+// numbers and why they are what they are are on RateLimitOptions.
+builder.Services.AddOutPostRateLimits(builder.Configuration);
 
 // Refresh-token lifetimes and the reuse grace (OP2-324, OP2-325). Validated at start: a zero
 // lifetime would sign every user out on their next refresh, and should stop a deploy rather
@@ -496,6 +501,9 @@ app.UseMiddleware<PreviewReadOnlyMiddleware>();
 #pragma warning disable ASP0001
 app.UseAuthorization();
 #pragma warning restore ASP0001
+
+// After routing (endpoint policies) and authentication (uploads count per user) (OP2-329).
+app.UseOutPostRateLimits();
 
 // Required by [FromForm] in minimal APIs, and wanted anyway: these forms change
 // connections and post credentials. SameSite=Lax blocks cross-SITE posts, but an app
