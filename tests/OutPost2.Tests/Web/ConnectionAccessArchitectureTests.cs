@@ -68,6 +68,8 @@ public sealed class ConnectionAccessArchitectureTests
             "background worker, no request; a job carries the one connection id it was minted with",
         [Path.Combine("src", "OutPost2.Web", "Code", "RepoNameEndpoints.cs")] =
             "cookie-signed settings page, checks ownership only",
+        [Path.Combine("src", "OutPost2.Infrastructure", "Security", "LegacyCredentialUpgrader.cs")] =
+            "startup re-seal pass (OP2-331), no request; rewrites SealedCredential in place and returns nothing",
     };
 
     [Fact]

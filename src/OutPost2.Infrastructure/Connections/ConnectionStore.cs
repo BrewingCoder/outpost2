@@ -144,11 +144,12 @@ public sealed class ConnectionStore(OutPostDbContext db, ICredentialProtector pr
                  && c.State == ConnectionState.NeedsAdminApproval
                  && c.HomeAccountId == null && c.Label == label, ct);
 
-        var sealedCredential = (await protector.ProtectAsync(credential, ct)).ToJson();
-
         if (existing is not null)
         {
-            existing.SealedCredential = sealedCredential;
+            // Sealed for THIS row (OP2-331). A reconnect, and the adoption of a parked row,
+            // both keep the row's id and owner, so the binding is simply re-made here
+            // against the same identity with a fresh data key.
+            existing.SealedCredential = await SealAsync(existing.UserId, existing.Id, credential, ct);
             existing.State = ConnectionState.Active;
             existing.LastHealthyAt = DateTimeOffset.UtcNow;
 
@@ -190,7 +191,8 @@ public sealed class ConnectionStore(OutPostDbContext db, ICredentialProtector pr
             Instance = instance,
             HomeAccountId = homeAccountId,
             AuthKind = authKind,
-            SealedCredential = sealedCredential,
+            // Filled in below: the seal is bound to this row's id, which has to exist first.
+            SealedCredential = "",
             State = ConnectionState.Active,
             LastHealthyAt = DateTimeOffset.UtcNow,
             // No connection becomes a default on its own. A default is standing
@@ -199,6 +201,11 @@ public sealed class ConnectionStore(OutPostDbContext db, ICredentialProtector pr
             IsDefaultForProvider = false,
             Capabilities = capabilities.ToList(),
         };
+
+        // The id is assigned client-side at construction (Guid v7), so it is already the
+        // id the row will be stored under — which is what lets the seal bind to it before
+        // the insert rather than needing a second write afterwards.
+        created.SealedCredential = await SealAsync(userId, created.Id, credential, ct);
 
         db.Connections.Add(created);
         await db.SaveChangesAsync(ct);
@@ -277,14 +284,22 @@ public sealed class ConnectionStore(OutPostDbContext db, ICredentialProtector pr
     public async Task<string?> GetCredentialAsync(Connection connection, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(connection.SealedCredential)) return null;
-        return await protector.UnprotectAsync(ProtectedCredential.FromJson(connection.SealedCredential), ct);
+
+        // Opened against the row it was read from (OP2-331). A blob copied here from another
+        // row or another user fails authentication instead of decrypting for this one.
+        return await protector.UnprotectAsync(
+            ProtectedCredential.FromJson(connection.SealedCredential),
+            SealContext.ConnectionCredential(connection.UserId, connection.Id), ct);
     }
 
     public async Task SetCredentialAsync(Connection connection, string credential, CancellationToken ct = default)
     {
-        connection.SealedCredential = (await protector.ProtectAsync(credential, ct)).ToJson();
+        connection.SealedCredential = await SealAsync(connection.UserId, connection.Id, credential, ct);
         await db.SaveChangesAsync(ct);
     }
+
+    private async Task<string> SealAsync(Guid userId, Guid connectionId, string credential, CancellationToken ct) =>
+        (await protector.ProtectAsync(credential, SealContext.ConnectionCredential(userId, connectionId), ct)).ToJson();
 
     public async Task SetDefaultAsync(Guid userId, Guid connectionId, CancellationToken ct = default)
     {

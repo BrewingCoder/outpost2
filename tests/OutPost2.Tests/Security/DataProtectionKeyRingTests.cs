@@ -1,8 +1,11 @@
 using System.Security.Cryptography;
 using System.Xml.Linq;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.XmlEncryption;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using OutPost2.Infrastructure.Data;
 using OutPost2.Infrastructure.Security;
 
@@ -121,6 +124,47 @@ public class DataProtectionKeyRingTests
         Assert.Throws<VaultException>(() => elsewhere.Decrypt(sealedInfo.EncryptedElement));
     }
 
+    // ── OP2-331: key ring elements sealed before context binding ─────────────
+
+    /// <summary>
+    /// What <see cref="VaultXmlEncryptor"/> wrote before OP2-331: the same element and the
+    /// same decryptor type, with an unbound v1 envelope inside. Every key ring element in
+    /// production today looks exactly like this.
+    /// </summary>
+    private sealed class LegacyVaultXmlEncryptor(IVaultTransitClient vault) : IXmlEncryptor
+    {
+        public EncryptedXmlInfo Encrypt(XElement plaintextElement) =>
+            new(new XElement("vaultSealedKey",
+                    LegacyEnvelope.SealAsync(vault, plaintextElement.ToString(SaveOptions.DisableFormatting))
+                        .GetAwaiter().GetResult()),
+                typeof(VaultXmlDecryptor));
+    }
+
+    [Fact]
+    public void A_key_ring_element_sealed_before_op2_331_still_decrypts()
+    {
+        var vault = new InMemoryVault();
+        var original = new XElement("key", new XElement("masterKey", "bWFzdGVyLWtleS1ieXRlcw=="));
+
+        var legacy = new LegacyVaultXmlEncryptor(vault).Encrypt(original);
+        Assert.Contains("\"v\":1}", legacy.EncryptedElement.Value, StringComparison.Ordinal);
+
+        var recovered = new VaultXmlDecryptor(new CredentialProtector(vault)).Decrypt(legacy.EncryptedElement);
+
+        Assert.Equal(original.ToString(SaveOptions.DisableFormatting),
+                     recovered.ToString(SaveOptions.DisableFormatting));
+    }
+
+    [Fact]
+    public void New_key_ring_elements_are_sealed_as_v2()
+    {
+        var sealedInfo = new VaultXmlEncryptor(new CredentialProtector(new InMemoryVault()))
+            .Encrypt(new XElement("key", "x"));
+
+        Assert.Equal(ProtectedCredential.ContextBoundVersion,
+            ProtectedCredential.FromJson(sealedInfo.EncryptedElement.Value).Version);
+    }
+
     // ── the regression: surviving a restart ──────────────────────────────────
 
     private const string Admin =
@@ -131,7 +175,8 @@ public class DataProtectionKeyRingTests
     /// stands in for a fresh container: new service provider, new key ring cache, same
     /// storage underneath.
     /// </summary>
-    private static ServiceProvider BuildHost(string connectionString, IVaultTransitClient vault)
+    private static ServiceProvider BuildHost(string connectionString, IVaultTransitClient vault,
+                                             bool legacyEncryptor = false)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -142,6 +187,11 @@ public class DataProtectionKeyRingTests
             .SetApplicationName("outpost2")
             .PersistKeysToDbContext<OutPostDbContext>()
             .ProtectKeysWithVault();
+
+        // Stands in for the code before OP2-331: new keys are written with the old
+        // envelope. Registered after ProtectKeysWithVault, so it wins.
+        if (legacyEncryptor)
+            services.Configure<KeyManagementOptions>(o => o.XmlEncryptor = new LegacyVaultXmlEncryptor(vault));
 
         return services.BuildServiceProvider();
     }
@@ -210,6 +260,111 @@ public class DataProtectionKeyRingTests
                     Assert.Contains("vaultSealedKey", r.Xml!, StringComparison.Ordinal);
                     Assert.DoesNotContain("<masterKey", r.Xml!, StringComparison.Ordinal);
                 });
+            }
+        }
+        finally
+        {
+            try
+            {
+                await using var admin = new OutPostDbContext(
+                    new DbContextOptionsBuilder<OutPostDbContext>().UseNpgsql(Admin).Options);
+                await admin.Database.ExecuteSqlRawAsync($"DROP DATABASE IF EXISTS {db} WITH (FORCE)");
+            }
+            catch { /* best effort */ }
+        }
+    }
+
+    [SkippableFact]
+    public async Task A_key_ring_written_before_op2_331_keeps_working_and_is_upgraded_in_place()
+    {
+        var db = "op2_dpk_" + Guid.NewGuid().ToString("n")[..12];
+        var target = Admin.Replace("Database=postgres", $"Database={db}");
+
+        try
+        {
+            await using var admin = new OutPostDbContext(
+                new DbContextOptionsBuilder<OutPostDbContext>().UseNpgsql(Admin).Options);
+            await admin.Database.ExecuteSqlRawAsync($"CREATE DATABASE {db}");
+        }
+        catch (Exception e)
+        {
+            Skip.If(true, $"Postgres not reachable on localhost:5435: {e.Message}");
+        }
+
+        try
+        {
+            await using (var ctx = new OutPostDbContext(
+                new DbContextOptionsBuilder<OutPostDbContext>().UseNpgsql(target).Options))
+            {
+                await ctx.Database.MigrateAsync();
+            }
+
+            var vault = new InMemoryVault();
+            const string payload = "op2:uid=synthetic|issued=2026-12-31";
+            string cookie;
+
+            // The deployment before this change: ring created and sealed with v1.
+            await using (var before = BuildHost(target, vault, legacyEncryptor: true))
+            {
+                cookie = before.GetRequiredService<IDataProtectionProvider>()
+                    .CreateProtector("op2.auth").Protect(payload);
+            }
+
+            async Task<List<ProtectedCredential>> Envelopes()
+            {
+                await using var ctx = new OutPostDbContext(
+                    new DbContextOptionsBuilder<OutPostDbContext>().UseNpgsql(target).Options);
+                return [.. (await ctx.DataProtectionKeys.AsNoTracking().ToListAsync())
+                    .SelectMany(r => XElement.Parse(r.Xml!).Descendants("vaultSealedKey"))
+                    .Select(e => ProtectedCredential.FromJson(e.Value))];
+            }
+
+            var legacy = await Envelopes();
+            Assert.NotEmpty(legacy);
+            Assert.All(legacy, e => Assert.True(e.IsLegacyUnbound));
+
+            // First deploy of the fix, before the upgrade pass has run: every session
+            // minted by the old code must still open. This is the sign-in-for-everyone case.
+            await using (var deployed = BuildHost(target, vault))
+            {
+                Assert.Equal(payload, deployed.GetRequiredService<IDataProtectionProvider>()
+                    .CreateProtector("op2.auth").Unprotect(cookie));
+            }
+
+            // The upgrade pass.
+            CredentialUpgradeResult result;
+            await using (var ctx = new OutPostDbContext(
+                new DbContextOptionsBuilder<OutPostDbContext>().UseNpgsql(target).Options))
+            {
+                result = await new LegacyCredentialUpgrader(ctx, new CredentialProtector(vault),
+                    NullLogger<LegacyCredentialUpgrader>.Instance).UpgradeAsync();
+            }
+
+            Assert.Equal(legacy.Count, result.KeyRingElementsUpgraded);
+            Assert.True(result.Complete);
+
+            var upgraded = await Envelopes();
+            Assert.Equal(legacy.Count, upgraded.Count);
+            Assert.All(upgraded, e => Assert.Equal(ProtectedCredential.ContextBoundVersion, e.Version));
+
+            // After it, on a fresh process with nothing cached — and with legacy envelopes
+            // now refused outright, so the cookie can only be opening through the v2 ring.
+            var strict = new ServiceCollection();
+            strict.AddLogging();
+            strict.AddDbContext<OutPostDbContext>(o => o.UseNpgsql(target));
+            strict.AddSingleton<IVaultTransitClient>(vault);
+            strict.Configure<CredentialProtectionOptions>(o => o.AcceptLegacyUnbound = false);
+            strict.AddSingleton<ICredentialProtector, CredentialProtector>();
+            strict.AddDataProtection().SetApplicationName("outpost2")
+                .PersistKeysToDbContext<OutPostDbContext>().ProtectKeysWithVault();
+
+            await using (var after = strict.BuildServiceProvider())
+            {
+                var protector = after.GetRequiredService<IDataProtectionProvider>().CreateProtector("op2.auth");
+                Assert.Equal(payload, protector.Unprotect(cookie));
+
+                // And a newly minted cookie round-trips too.
+                Assert.Equal("fresh", protector.Unprotect(protector.Protect("fresh")));
             }
         }
         finally

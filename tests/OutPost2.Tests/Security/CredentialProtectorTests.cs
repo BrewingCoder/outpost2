@@ -47,22 +47,24 @@ public class CredentialProtectorTests
         public Task<bool> HealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
     }
 
+    private static readonly SealContext Ctx = SealContext.ConnectionCredential(Guid.NewGuid(), Guid.NewGuid());
+
     private const string Secret = "0.AXkAeyJhbGciOiJ...a-refresh-token-shaped-string";
 
     [Fact]
     public async Task Round_trips_a_credential()
     {
         var p = new CredentialProtector(new FakeVault());
-        var sealedCred = await p.ProtectAsync(Secret);
+        var sealedCred = await p.ProtectAsync(Secret, Ctx);
 
-        Assert.Equal(Secret, await p.UnprotectAsync(sealedCred));
+        Assert.Equal(Secret, await p.UnprotectAsync(sealedCred, Ctx));
     }
 
     [Fact]
     public async Task Ciphertext_does_not_contain_the_plaintext()
     {
         var p = new CredentialProtector(new FakeVault());
-        var sealedCred = await p.ProtectAsync(Secret);
+        var sealedCred = await p.ProtectAsync(Secret, Ctx);
 
         var blob = sealedCred.ToJson();
         Assert.DoesNotContain(Secret, blob, StringComparison.Ordinal);
@@ -75,7 +77,7 @@ public class CredentialProtectorTests
         // The whole point: a stolen database must be inert without live Vault access.
         var vault = new FakeVault();
         var p = new CredentialProtector(vault);
-        var sealedCred = await p.ProtectAsync(Secret);
+        var sealedCred = await p.ProtectAsync(Secret, Ctx);
 
         Assert.StartsWith("vault:v", sealedCred.WrappedKey);
         Assert.Throws<FormatException>(() => Convert.FromBase64String(sealedCred.WrappedKey));
@@ -88,8 +90,8 @@ public class CredentialProtectorTests
         var vault = new FakeVault();
         var p = new CredentialProtector(vault);
 
-        var a = await p.ProtectAsync("first");
-        var b = await p.ProtectAsync("second");
+        var a = await p.ProtectAsync("first", Ctx);
+        var b = await p.ProtectAsync("second", Ctx);
 
         Assert.NotEqual(a.WrappedKey, b.WrappedKey);
         Assert.Equal(2, vault.GenerateCalls);
@@ -100,8 +102,8 @@ public class CredentialProtectorTests
     {
         var p = new CredentialProtector(new FakeVault());
 
-        var a = await p.ProtectAsync(Secret);
-        var b = await p.ProtectAsync(Secret);
+        var a = await p.ProtectAsync(Secret, Ctx);
+        var b = await p.ProtectAsync(Secret, Ctx);
 
         Assert.NotEqual(a.Ciphertext, b.Ciphertext);
         Assert.NotEqual(a.Nonce, b.Nonce);
@@ -111,26 +113,27 @@ public class CredentialProtectorTests
     public async Task Tampered_ciphertext_is_rejected_rather_than_returning_garbage()
     {
         var p = new CredentialProtector(new FakeVault());
-        var sealedCred = await p.ProtectAsync(Secret);
+        var sealedCred = await p.ProtectAsync(Secret, Ctx);
 
         var bytes = Convert.FromBase64String(sealedCred.Ciphertext);
         bytes[0] ^= 0xFF;
         var tampered = sealedCred with { Ciphertext = Convert.ToBase64String(bytes) };
 
-        await Assert.ThrowsAsync<AuthenticationTagMismatchException>(() => p.UnprotectAsync(tampered));
+        var ex = await Assert.ThrowsAsync<CredentialBindingException>(() => p.UnprotectAsync(tampered, Ctx));
+        Assert.IsType<AuthenticationTagMismatchException>(ex.InnerException);
     }
 
     [Fact]
     public async Task Tampered_tag_is_rejected()
     {
         var p = new CredentialProtector(new FakeVault());
-        var sealedCred = await p.ProtectAsync(Secret);
+        var sealedCred = await p.ProtectAsync(Secret, Ctx);
 
         var tag = Convert.FromBase64String(sealedCred.Tag);
         tag[0] ^= 0xFF;
 
-        await Assert.ThrowsAsync<AuthenticationTagMismatchException>(
-            () => p.UnprotectAsync(sealedCred with { Tag = Convert.ToBase64String(tag) }));
+        await Assert.ThrowsAsync<CredentialBindingException>(
+            () => p.UnprotectAsync(sealedCred with { Tag = Convert.ToBase64String(tag) }, Ctx));
     }
 
     [Fact]
@@ -140,7 +143,7 @@ public class CredentialProtectorTests
         var vault = new FakeVault();
         var p = new CredentialProtector(vault);
 
-        var v1 = await p.ProtectAsync(Secret);
+        var v1 = await p.ProtectAsync(Secret, Ctx);
 
         vault.KekVersion = 2;
         var v2 = await p.RewrapAsync(v1);
@@ -151,7 +154,7 @@ public class CredentialProtectorTests
         // Ciphertext untouched: rotation never decrypts or rewrites the credential itself.
         Assert.Equal(v1.Ciphertext, v2.Ciphertext);
         Assert.Equal(v1.Nonce, v2.Nonce);
-        Assert.Equal(Secret, await p.UnprotectAsync(v2));
+        Assert.Equal(Secret, await p.UnprotectAsync(v2, Ctx));
     }
 
     [Fact]
@@ -160,8 +163,8 @@ public class CredentialProtectorTests
         var vault = new FakeVault();
         var p = new CredentialProtector(vault);
 
-        var json = (await p.ProtectAsync(Secret)).ToJson();
-        Assert.Equal(Secret, await p.UnprotectAsync(ProtectedCredential.FromJson(json)));
+        var json = (await p.ProtectAsync(Secret, Ctx)).ToJson();
+        Assert.Equal(Secret, await p.UnprotectAsync(ProtectedCredential.FromJson(json), Ctx));
     }
 
     [Theory]
@@ -171,7 +174,7 @@ public class CredentialProtectorTests
     public async Task Handles_edge_case_payloads(string payload)
     {
         var p = new CredentialProtector(new FakeVault());
-        Assert.Equal(payload, await p.UnprotectAsync(await p.ProtectAsync(payload)));
+        Assert.Equal(payload, await p.UnprotectAsync(await p.ProtectAsync(payload, Ctx), Ctx));
     }
 
     [Fact]
@@ -181,6 +184,6 @@ public class CredentialProtectorTests
         var big = new string('A', 4096);
         var p = new CredentialProtector(new FakeVault());
 
-        Assert.Equal(big, await p.UnprotectAsync(await p.ProtectAsync(big)));
+        Assert.Equal(big, await p.UnprotectAsync(await p.ProtectAsync(big, Ctx), Ctx));
     }
 }
